@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Build outputs (installers / unpacked binaries)
+dist/
+
+# Logs & temporary files
+*.log
+*.icarus
+*.tmp
+
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini

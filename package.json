@@ -1,0 +1,64 @@
+{
+  "name": "icarus-dm",
+  "version": "1.1.0",
+  "description": "Icarus DM — High-speed multi-connection desktop download manager for large files and direct links",
+  "author": "Icarus DM",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test:engine": "node tests/engine.test.js",
+    "test:bridge": "node tests/bridge.test.js",
+    "gen:icons": "node scripts/generate-icons.js",
+    "build:win": "electron-builder --win"
+  },
+  "build": {
+    "appId": "com.icarus.dm",
+    "productName": "Icarus DM",
+    "directories": {
+      "buildResources": "build",
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "extension",
+        "to": "extension"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Icarus DM",
+      "artifactName": "Icarus-DM-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "Icarus-DM-Portable-${version}.exe"
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

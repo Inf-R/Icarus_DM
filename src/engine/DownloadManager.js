@@ -1,0 +1,383 @@
+'use strict';
+
+const EventEmitter = require('events');
+const fs = require('fs');
+const fsp = require('fs/promises');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { DownloadTask } = require('./DownloadTask');
+const { probeUrl, getUniqueFilePath, sanitizeFilename, computeSha256 } = require('./utils');
+
+class DownloadManager extends EventEmitter {
+  constructor(options = {}) {
+    super();
+    this.dataDir = options.dataDir || path.join(os.homedir(), '.icarus-dm');
+    this.stateFile = path.join(this.dataDir, 'downloads.json');
+    this.settingsFile = path.join(this.dataDir, 'settings.json');
+
+    this.settings = {
+      downloadDir: options.downloadDir || path.join(os.homedir(), 'Downloads', 'Icarus DM'),
+      defaultConnections: 8,
+      maxConcurrentDownloads: 3,
+      globalSpeedLimit: 0, // bytes/sec, 0 = unlimited
+      autoDetectClipboard: true,
+      minimizeToTray: true,
+      launchAtLogin: false,
+    };
+
+    /** @type {Map<string, DownloadTask>} */
+    this.tasks = new Map();
+    this._saveTimer = null;
+    this._persistInterval = null;
+  }
+
+  async init() {
+    await fsp.mkdir(this.dataDir, { recursive: true });
+
+    // Load settings
+    if (fs.existsSync(this.settingsFile)) {
+      try {
+        const raw = await fsp.readFile(this.settingsFile, 'utf8');
+        const parsed = JSON.parse(raw);
+        this.settings = { ...this.settings, ...parsed };
+      } catch {
+        // use defaults
+      }
+    }
+
+    await fsp.mkdir(this.settings.downloadDir, { recursive: true });
+
+    // Load persisted tasks
+    if (fs.existsSync(this.stateFile)) {
+      try {
+        const raw = await fsp.readFile(this.stateFile, 'utf8');
+        const list = JSON.parse(raw);
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            // Never auto-resume interrupted tasks silently on boot; restore as paused
+            if (item.status === 'downloading' || item.status === 'probing') {
+              item.status = 'paused';
+            }
+            const task = new DownloadTask(item);
+            this._attachTaskListeners(task);
+            this.tasks.set(task.id, task);
+          }
+        }
+      } catch {
+        // start fresh if corrupted
+      }
+    }
+
+    // Periodic persistence every 2s while any download is active
+    this._persistInterval = setInterval(() => {
+      if (this.getActiveTasks().length > 0) {
+        this._saveStateNow().catch(() => {});
+      }
+    }, 2000);
+  }
+
+  _attachTaskListeners(task) {
+    task.on('progress', (snapshot) => {
+      this.emit('taskUpdate', snapshot);
+      this.emit('statsUpdate', this.getGlobalStats());
+    });
+
+    task.on('stateChange', (snapshot) => {
+      this._applyGlobalSpeedLimit();
+      this._scheduleSave();
+      this.emit('taskUpdate', snapshot);
+      this.emit('statsUpdate', this.getGlobalStats());
+      if (snapshot.status === 'completed' || snapshot.status === 'paused' || snapshot.status === 'error' || snapshot.status === 'cancelled') {
+        this._processQueue();
+      }
+    });
+  }
+
+  async probe(url, customHeaders = {}) {
+    return probeUrl(url, customHeaders);
+  }
+
+  async addDownload(opts) {
+    const url = (opts.url || '').trim();
+    if (!url) throw new Error('URL tidak boleh kosong');
+
+    let probeInfo = null;
+    if (!opts.skipProbe && (!opts.fileName || opts.totalSize === undefined)) {
+      probeInfo = await probeUrl(url, opts.customHeaders || {});
+    }
+
+    const saveDir = opts.saveDir || this.settings.downloadDir;
+    const rawFileName = opts.fileName || (probeInfo && probeInfo.fileName) || 'download.bin';
+    const safeName = sanitizeFilename(rawFileName);
+    const uniqueSavePath = await getUniqueFilePath(saveDir, safeName);
+    const finalFileName = path.basename(uniqueSavePath);
+
+    const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+    const task = new DownloadTask({
+      id,
+      url,
+      finalUrl: opts.finalUrl || (probeInfo && probeInfo.finalUrl) || url,
+      fileName: finalFileName,
+      savePath: uniqueSavePath,
+      tempPath: `${uniqueSavePath}.icarus`,
+      totalSize: opts.totalSize !== undefined ? opts.totalSize : (probeInfo && probeInfo.totalSize) || 0,
+      acceptRanges: opts.acceptRanges !== undefined ? opts.acceptRanges : Boolean(probeInfo && probeInfo.acceptRanges),
+      mimeType: opts.mimeType || (probeInfo && probeInfo.mimeType) || 'application/octet-stream',
+      etag: opts.etag || (probeInfo && probeInfo.etag) || null,
+      customHeaders: opts.customHeaders || {},
+      connections: Math.max(1, Math.min(16, Number(opts.connections) || this.settings.defaultConnections)),
+      speedLimit: Math.max(0, Number(opts.speedLimit) || 0),
+      status: opts.startImmediately === false ? 'paused' : 'queued',
+    });
+
+    this._attachTaskListeners(task);
+    this.tasks.set(task.id, task);
+    await this._saveStateNow();
+    this.emit('taskAdded', task.getSnapshot());
+    this.emit('statsUpdate', this.getGlobalStats());
+
+    if (opts.startImmediately !== false) {
+      this._processQueue();
+    }
+
+    return task.getSnapshot();
+  }
+
+  async pause(id) {
+    const task = this.tasks.get(id);
+    if (!task) return null;
+    await task.pause();
+    return task.getSnapshot();
+  }
+
+  async resume(id) {
+    const task = this.tasks.get(id);
+    if (!task) return null;
+    if (task.status === 'completed' || task.status === 'downloading') return task.getSnapshot();
+
+    task.error = null;
+    task.status = 'queued';
+    this.emit('taskUpdate', task.getSnapshot());
+    this._processQueue();
+    return task.getSnapshot();
+  }
+
+  async pauseAll() {
+    const ops = [];
+    for (const task of this.tasks.values()) {
+      if (task.status === 'downloading' || task.status === 'probing' || task.status === 'queued') {
+        ops.push(task.pause());
+      }
+    }
+    await Promise.all(ops);
+    await this._saveStateNow();
+    return this.getAllSnapshots();
+  }
+
+  async resumeAll() {
+    for (const task of this.tasks.values()) {
+      if (task.status === 'paused' || task.status === 'error') {
+        task.error = null;
+        task.status = 'queued';
+        this.emit('taskUpdate', task.getSnapshot());
+      }
+    }
+    this._processQueue();
+    await this._saveStateNow();
+    return this.getAllSnapshots();
+  }
+
+  async setTaskSpeedLimit(id, bytesPerSec) {
+    const task = this.tasks.get(id);
+    if (!task) return null;
+    task.setSpeedLimit(bytesPerSec);
+    this._scheduleSave();
+    this.emit('taskUpdate', task.getSnapshot());
+    return task.getSnapshot();
+  }
+
+  async remove(id, deleteFile = false) {
+    const task = this.tasks.get(id);
+    if (!task) return false;
+    await task.cancel(true);
+
+    if (deleteFile && task.savePath && fs.existsSync(task.savePath)) {
+      try {
+        await fsp.unlink(task.savePath);
+      } catch {
+        // ignore if locked
+      }
+    }
+
+    this.tasks.delete(id);
+    await this._saveStateNow();
+    this.emit('taskRemoved', id);
+    this.emit('statsUpdate', this.getGlobalStats());
+    this._processQueue();
+    return true;
+  }
+
+  async clearCompleted() {
+    const removed = [];
+    for (const [id, task] of this.tasks.entries()) {
+      if (task.status === 'completed') {
+        this.tasks.delete(id);
+        removed.push(id);
+      }
+    }
+    if (removed.length > 0) {
+      await this._saveStateNow();
+      for (const id of removed) {
+        this.emit('taskRemoved', id);
+      }
+      this.emit('statsUpdate', this.getGlobalStats());
+    }
+    return removed;
+  }
+
+  async verifySha256(id, onProgress) {
+    const task = this.tasks.get(id);
+    if (!task) throw new Error('Unduhan tidak ditemukan');
+    if (task.status !== 'completed') throw new Error('Unduhan belum selesai');
+    if (!fs.existsSync(task.savePath)) throw new Error('File tidak ditemukan di disk');
+
+    const hash = await computeSha256(task.savePath, onProgress);
+    task.sha256 = hash;
+    await this._saveStateNow();
+    this.emit('taskUpdate', task.getSnapshot());
+    return hash;
+  }
+
+  async updateSettings(partial) {
+    this.settings = {
+      ...this.settings,
+      ...partial,
+      defaultConnections: Math.max(1, Math.min(16, Number(partial.defaultConnections ?? this.settings.defaultConnections) || 8)),
+      maxConcurrentDownloads: Math.max(1, Math.min(10, Number(partial.maxConcurrentDownloads ?? this.settings.maxConcurrentDownloads) || 3)),
+      globalSpeedLimit: Math.max(0, Number(partial.globalSpeedLimit ?? this.settings.globalSpeedLimit) || 0),
+    };
+
+    if (this.settings.downloadDir) {
+      await fsp.mkdir(this.settings.downloadDir, { recursive: true });
+    }
+
+    await fsp.writeFile(this.settingsFile, JSON.stringify(this.settings, null, 2), 'utf8');
+    this._applyGlobalSpeedLimit();
+    this._processQueue();
+    this.emit('settingsUpdate', { ...this.settings });
+    return { ...this.settings };
+  }
+
+  getActiveTasks() {
+    const active = [];
+    for (const task of this.tasks.values()) {
+      if (task.status === 'downloading' || task.status === 'probing') {
+        active.push(task);
+      }
+    }
+    return active;
+  }
+
+  getAllSnapshots() {
+    return Array.from(this.tasks.values())
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((t) => t.getSnapshot());
+  }
+
+  getGlobalStats() {
+    let totalSpeed = 0;
+    let activeCount = 0;
+    let queuedCount = 0;
+    let pausedCount = 0;
+    let completedCount = 0;
+    let totalActiveBytes = 0;
+    let downloadedActiveBytes = 0;
+
+    for (const task of this.tasks.values()) {
+      if (task.status === 'downloading' || task.status === 'probing') {
+        activeCount += 1;
+        totalSpeed += task._currentSpeed || 0;
+        if (task.totalSize > 0) {
+          totalActiveBytes += task.totalSize;
+          downloadedActiveBytes += task.segments.length > 0 ? task._sumDownloaded() : task.downloadedBytes;
+        }
+      } else if (task.status === 'queued') {
+        queuedCount += 1;
+      } else if (task.status === 'paused' || task.status === 'error') {
+        pausedCount += 1;
+      } else if (task.status === 'completed') {
+        completedCount += 1;
+      }
+    }
+
+    return {
+      totalSpeed,
+      activeCount,
+      queuedCount,
+      pausedCount,
+      completedCount,
+      totalCount: this.tasks.size,
+      overallActiveProgress: totalActiveBytes > 0 ? downloadedActiveBytes / totalActiveBytes : activeCount > 0 ? -1 : 0,
+    };
+  }
+
+  _processQueue() {
+    const active = this.getActiveTasks();
+    let slots = this.settings.maxConcurrentDownloads - active.length;
+    if (slots <= 0) return;
+
+    const queued = Array.from(this.tasks.values())
+      .filter((t) => t.status === 'queued')
+      .sort((a, b) => a.createdAt - b.createdAt);
+
+    for (const task of queued) {
+      if (slots <= 0) break;
+      slots -= 1;
+      task.start().catch(() => {});
+    }
+    this._applyGlobalSpeedLimit();
+  }
+
+  _applyGlobalSpeedLimit() {
+    const active = this.getActiveTasks();
+    if (active.length === 0) return;
+
+    const globalLimit = this.settings.globalSpeedLimit;
+    for (const task of active) {
+      if (globalLimit > 0) {
+        const share = Math.max(16 * 1024, Math.floor(globalLimit / active.length));
+        const effective = task.speedLimit > 0 ? Math.min(task.speedLimit, share) : share;
+        task._limiter.setLimit(effective);
+      } else {
+        task._limiter.setLimit(task.speedLimit);
+      }
+    }
+  }
+
+  _scheduleSave() {
+    if (this._saveTimer) clearTimeout(this._saveTimer);
+    this._saveTimer = setTimeout(() => {
+      this._saveStateNow().catch(() => {});
+    }, 300);
+  }
+
+  async _saveStateNow() {
+    const list = Array.from(this.tasks.values()).map((t) => t.toJSON());
+    const tmp = `${this.stateFile}.tmp`;
+    await fsp.writeFile(tmp, JSON.stringify(list, null, 2), 'utf8');
+    await fsp.rename(tmp, this.stateFile);
+  }
+
+  async shutdown() {
+    if (this._persistInterval) clearInterval(this._persistInterval);
+    if (this._saveTimer) clearTimeout(this._saveTimer);
+    await this.pauseAll();
+    await this._saveStateNow();
+  }
+}
+
+module.exports = {
+  DownloadManager,
+};

@@ -1,0 +1,926 @@
+'use strict';
+
+(() => {
+  const state = {
+    tasks: new Map(),
+    settings: {
+      downloadDir: '',
+      defaultConnections: 8,
+      maxConcurrentDownloads: 3,
+      globalSpeedLimit: 0,
+      minimizeToTray: true,
+      launchAtLogin: false,
+    },
+    stats: {
+      totalSpeed: 0,
+      activeCount: 0,
+      queuedCount: 0,
+      pausedCount: 0,
+      completedCount: 0,
+      totalCount: 0,
+    },
+    filter: 'all',
+    search: '',
+    selectedId: null,
+    deleteTargetId: null,
+    lastProbe: null,
+    capturedHeaders: null,
+    bridge: {
+      listening: false,
+      port: 17420,
+      extensionDir: '',
+    },
+    speedHistory: new Array(24).fill(0),
+    hashingId: null,
+  };
+
+  // DOM helpers
+  const $ = (id) => document.getElementById(id);
+
+  // Formatters
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return '—';
+    if (bytes === 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+    const val = bytes / Math.pow(1024, i);
+    return `${val >= 100 || i === 0 ? val.toFixed(0) : val.toFixed(2)} ${units[i]}`;
+  }
+
+  function formatSpeed(bps) {
+    if (!bps || bps <= 0) return '0 B/s';
+    return `${formatBytes(bps)}/s`;
+  }
+
+  function formatEta(seconds) {
+    if (!Number.isFinite(seconds) || seconds === null || seconds < 0) return '—';
+    const s = Math.ceil(seconds);
+    if (s < 60) return `${s} dtk`;
+    const m = Math.floor(s / 60);
+    const remS = s % 60;
+    if (m < 60) return `${m} mnt ${remS} dtk`;
+    const h = Math.floor(m / 60);
+    const remM = m % 60;
+    return `${h} jam ${remM} mnt`;
+  }
+
+  function statusLabel(status) {
+    switch (status) {
+      case 'downloading': return 'Mengunduh';
+      case 'probing': return 'Memeriksa';
+      case 'queued': return 'Antrean';
+      case 'paused': return 'Dijeda';
+      case 'completed': return 'Selesai';
+      case 'error': return 'Gagal';
+      case 'cancelled': return 'Dibatalkan';
+      default: return status;
+    }
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function showToast(message, type = 'info') {
+    const container = $('toast-container');
+    const el = document.createElement('div');
+    el.className = `toast ${type}`;
+    el.textContent = message;
+    container.appendChild(el);
+    setTimeout(() => {
+      el.remove();
+    }, 3400);
+  }
+
+  // Filtering
+  function getFilteredTasks() {
+    const q = state.search.trim().toLowerCase();
+    return Array.from(state.tasks.values())
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .filter((t) => {
+        if (state.filter === 'active' && t.status !== 'downloading' && t.status !== 'probing') return false;
+        if (state.filter === 'queued' && t.status !== 'queued') return false;
+        if (state.filter === 'paused' && t.status !== 'paused' && t.status !== 'error') return false;
+        if (state.filter === 'completed' && t.status !== 'completed') return false;
+        if (q && !t.fileName.toLowerCase().includes(q) && !t.url.toLowerCase().includes(q)) return false;
+        return true;
+      });
+  }
+
+  // Rendering: Sidebar & Status Bar
+  function renderStats() {
+    const tasks = Array.from(state.tasks.values());
+    let active = 0, queued = 0, paused = 0, completed = 0;
+    for (const t of tasks) {
+      if (t.status === 'downloading' || t.status === 'probing') active++;
+      else if (t.status === 'queued') queued++;
+      else if (t.status === 'paused' || t.status === 'error') paused++;
+      else if (t.status === 'completed') completed++;
+    }
+
+    $('count-all').textContent = tasks.length;
+    $('count-active').textContent = active;
+    $('count-queued').textContent = queued;
+    $('count-paused').textContent = paused;
+    $('count-completed').textContent = completed;
+
+    const totalSpeed = state.stats.totalSpeed || 0;
+    $('global-speed-value').textContent = formatSpeed(totalSpeed);
+
+    const limitTag = $('sidebar-limit-tag');
+    if (state.settings.globalSpeedLimit > 0) {
+      limitTag.textContent = `Maks ${formatSpeed(state.settings.globalSpeedLimit)}`;
+      limitTag.classList.remove('hidden');
+    } else {
+      limitTag.classList.add('hidden');
+    }
+
+    $('status-folder-link').textContent = state.settings.downloadDir || '—';
+    $('status-connections-info').textContent = `Default ${state.settings.defaultConnections} koneksi · Maks ${state.settings.maxConcurrentDownloads} bersamaan`;
+    $('status-active-info').textContent = `${active} aktif · ${queued} antrean`;
+
+    const bridgeDot = $('status-bridge-dot');
+    const bridgeText = $('status-bridge-text');
+    if (state.bridge.listening) {
+      bridgeDot.classList.add('online');
+      bridgeText.textContent = `Ekstensi Chrome: Siap (:${state.bridge.port})`;
+    } else {
+      bridgeDot.classList.remove('online');
+      bridgeText.textContent = 'Ekstensi Chrome: Offline';
+    }
+  }
+
+  function pushSpeedSample(bps) {
+    state.speedHistory.push(bps || 0);
+    if (state.speedHistory.length > 24) state.speedHistory.shift();
+    const max = Math.max(1024 * 100, ...state.speedHistory);
+    const container = $('speed-sparkline');
+    container.innerHTML = state.speedHistory
+      .map((val, idx) => {
+        const pct = Math.max(8, Math.round((val / max) * 100));
+        const isLast = idx === state.speedHistory.length - 1;
+        return `<div class="spark-bar${isLast ? ' latest' : ''}" style="height:${val > 0 ? pct : 8}%"></div>`;
+      })
+      .join('');
+  }
+
+  // Rendering: Download List
+  function renderSegmentMiniBar(task) {
+    const segs = task.segments && task.segments.length > 0 ? task.segments : null;
+    const fillClass =
+      task.status === 'completed'
+        ? 'completed'
+        : task.status === 'paused'
+          ? 'paused'
+          : task.status === 'error'
+            ? 'error'
+            : '';
+
+    if (!segs || !task.totalSize) {
+      return `<div class="mini-seg-track"><div class="mini-seg-slot" style="flex:1"><div class="mini-seg-fill ${fillClass}" style="width:${task.percent}%"></div></div></div>`;
+    }
+
+    const total = task.totalSize || 1;
+    const slots = segs
+      .map((s) => {
+        const weight = Math.max(1, (s.size / total) * 100);
+        const cls = s.status === 'completed' ? 'completed' : fillClass;
+        return `<div class="mini-seg-slot" style="flex:${weight}"><div class="mini-seg-fill ${cls}" style="width:${s.percent.toFixed(1)}%"></div></div>`;
+      })
+      .join('');
+
+    return `<div class="mini-seg-track">${slots}</div>`;
+  }
+
+  function renderDownloadList() {
+    const listEl = $('download-list');
+    const emptyEl = $('empty-state');
+    const items = getFilteredTasks();
+
+    if (items.length === 0) {
+      listEl.innerHTML = '';
+      emptyEl.classList.remove('hidden');
+      if (state.tasks.size === 0) {
+        $('empty-title').textContent = 'Belum ada unduhan';
+        $('empty-desc').textContent =
+          'Tempel direct link file besar (ISO, arsip, installer, dataset) untuk mengunduh dengan banyak koneksi paralel.';
+        $('btn-empty-add').classList.remove('hidden');
+      } else {
+        $('empty-title').textContent = 'Tidak ada hasil yang cocok';
+        $('empty-desc').textContent = 'Ubah filter kategori atau kata kunci pencarian untuk melihat unduhan lainnya.';
+        $('btn-empty-add').classList.add('hidden');
+      }
+      return;
+    }
+
+    emptyEl.classList.add('hidden');
+
+    listEl.innerHTML = items
+      .map((t) => {
+        const isSelected = t.id === state.selectedId;
+        const sizeText = t.totalSize > 0 ? formatBytes(t.totalSize) : formatBytes(t.downloadedBytes);
+        const downloadedText =
+          t.totalSize > 0
+            ? `${formatBytes(t.downloadedBytes)} / ${formatBytes(t.totalSize)}`
+            : formatBytes(t.downloadedBytes);
+        const speedText = t.status === 'downloading' ? formatSpeed(t.speed) : statusLabel(t.status);
+        const etaText = t.status === 'downloading' ? formatEta(t.eta) : '—';
+
+        const connInfo =
+          t.status === 'downloading'
+            ? `${t.activeConnections} koneksi aktif`
+            : t.status === 'error'
+              ? t.error || 'Terjadi kesalahan'
+              : t.acceptRanges
+                ? `${t.connections} segmen`
+                : 'Koneksi tunggal';
+
+        let primaryAction = '';
+        if (t.status === 'downloading' || t.status === 'probing' || t.status === 'queued') {
+          primaryAction = `<button class="icon-btn" data-action="pause" data-id="${t.id}" title="Jeda">⏸</button>`;
+        } else if (t.status === 'paused' || t.status === 'error') {
+          primaryAction = `<button class="icon-btn" data-action="resume" data-id="${t.id}" title="Lanjutkan">▶</button>`;
+        } else if (t.status === 'completed') {
+          primaryAction = `<button class="icon-btn" data-action="open" data-id="${t.id}" title="Buka file">↗</button>`;
+        }
+
+        return `
+          <div class="download-row${isSelected ? ' selected' : ''}" data-id="${t.id}">
+            <div class="cell-name">
+              <div class="file-title" title="${escapeHtml(t.fileName)}">${escapeHtml(t.fileName)}</div>
+              <div class="file-sub">
+                <span class="status-pill pill-${t.status}">${statusLabel(t.status)}</span>
+                <span title="${escapeHtml(connInfo)}">${escapeHtml(connInfo)}</span>
+              </div>
+            </div>
+            <div class="cell-num">${sizeText}</div>
+            <div class="progress-col">
+              <div class="progress-meta">
+                <span>${t.percent.toFixed(1)}%</span>
+                <span>${downloadedText}</span>
+              </div>
+              ${renderSegmentMiniBar(t)}
+            </div>
+            <div class="cell-speed${t.status !== 'downloading' ? ' idle' : ''}">${speedText}</div>
+            <div class="cell-num">${etaText}</div>
+            <div class="row-actions">
+              ${primaryAction}
+              <button class="icon-btn" data-action="folder" data-id="${t.id}" title="Tampilkan di folder">📁</button>
+              <button class="icon-btn danger" data-action="delete" data-id="${t.id}" title="Hapus">✕</button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  // Rendering: Bottom Inspector
+  function renderInspector() {
+    const panel = $('inspector-panel');
+    const task = state.selectedId ? state.tasks.get(state.selectedId) : null;
+
+    if (!task) {
+      panel.classList.add('hidden');
+      return;
+    }
+
+    panel.classList.remove('hidden');
+    $('insp-filename').textContent = task.fileName;
+
+    const pill = $('insp-status-pill');
+    pill.textContent = statusLabel(task.status);
+    pill.className = `status-pill pill-${task.status}`;
+
+    $('insp-btn-open').classList.toggle('hidden', task.status !== 'completed');
+    $('insp-savepath').textContent = task.savePath;
+    $('insp-savepath').title = task.savePath;
+    $('insp-resume').textContent = task.acceptRanges
+      ? `Didukung (HTTP Range · ${task.connections} koneksi)`
+      : 'Tidak didukung oleh server (1 koneksi)';
+
+    // Sync limit input only when not actively focused
+    const limitInput = $('insp-limit-input');
+    if (document.activeElement !== limitInput) {
+      limitInput.value = task.speedLimit > 0 ? (task.speedLimit / (1024 * 1024)).toFixed(1) : '0';
+    }
+
+    // Error row
+    const errRow = $('insp-error-row');
+    if (task.error) {
+      errRow.style.display = 'flex';
+      $('insp-error-msg').textContent = task.error;
+    } else {
+      errRow.style.display = 'none';
+    }
+
+    // Segment Map & Cards
+    const segs = task.segments || [];
+    $('insp-seg-summary').textContent =
+      segs.length > 0
+        ? `${segs.length} segmen · ${task.activeConnections} aktif · ${task.percent.toFixed(1)}%`
+        : 'Menunggu inisialisasi segmen';
+
+    const total = task.totalSize || 1;
+    const mapBar = $('insp-segment-bar');
+    if (segs.length === 0) {
+      mapBar.innerHTML = `<div class="seg-map-cell" style="flex:1"><div class="seg-map-fill" style="width:${task.percent}%"></div></div>`;
+    } else {
+      mapBar.innerHTML = segs
+        .map((s) => {
+          const weight = Math.max(1, (s.size / total) * 100);
+          const cls =
+            s.status === 'completed' || task.status === 'completed'
+              ? 'completed'
+              : task.status === 'paused'
+                ? 'paused'
+                : s.status === 'error'
+                  ? 'error'
+                  : '';
+          return `<div class="seg-map-cell" style="flex:${weight}" title="Segmen #${s.id + 1}: ${s.percent.toFixed(1)}%"><div class="seg-map-fill ${cls}" style="width:${s.percent.toFixed(1)}%"></div></div>`;
+        })
+        .join('');
+    }
+
+    const segGrid = $('insp-segment-grid');
+    segGrid.innerHTML = segs
+      .map((s) => {
+        const cls =
+          s.status === 'completed' || task.status === 'completed'
+            ? 'completed'
+            : task.status === 'paused'
+              ? 'paused'
+              : s.status === 'error'
+                ? 'error'
+                : '';
+        return `
+          <div class="seg-card">
+            <div class="seg-card-top">
+              <span>Segmen #${s.id + 1}</span>
+              <span>${s.percent.toFixed(0)}%</span>
+            </div>
+            <div class="seg-card-bar">
+              <div class="seg-map-fill ${cls}" style="width:${s.percent.toFixed(1)}%"></div>
+            </div>
+            <div class="seg-card-bytes">${formatBytes(s.downloaded)} / ${formatBytes(s.size)}</div>
+          </div>
+        `;
+      })
+      .join('');
+
+    // Checksum Box
+    const checksumBox = $('insp-checksum-box');
+    if (task.status === 'completed') {
+      checksumBox.classList.remove('hidden');
+      const hashRes = $('insp-hash-result');
+      const compareWrap = $('insp-hash-compare-wrap');
+      const hashBtn = $('insp-btn-hash');
+
+      if (state.hashingId === task.id) {
+        hashBtn.disabled = true;
+      } else {
+        hashBtn.disabled = false;
+        hashBtn.textContent = task.sha256 ? 'Hitung ulang' : 'Hitung SHA-256';
+      }
+
+      if (task.sha256) {
+        hashRes.textContent = task.sha256;
+        hashRes.classList.remove('hidden');
+        compareWrap.classList.remove('hidden');
+        evaluateHashComparison(task.sha256);
+      } else {
+        hashRes.classList.add('hidden');
+        compareWrap.classList.add('hidden');
+      }
+    } else {
+      checksumBox.classList.add('hidden');
+    }
+  }
+
+  function evaluateHashComparison(actualHash) {
+    const expected = ($('insp-hash-expected').value || '').trim().toLowerCase();
+    const verdict = $('insp-hash-verdict');
+    if (!expected) {
+      verdict.textContent = '';
+      verdict.className = 'hash-verdict';
+      return;
+    }
+    if (expected === actualHash.toLowerCase()) {
+      verdict.textContent = 'Cocok ✓';
+      verdict.className = 'hash-verdict match';
+    } else {
+      verdict.textContent = 'Tidak cocok ✕';
+      verdict.className = 'hash-verdict mismatch';
+    }
+  }
+
+  function renderAll() {
+    renderStats();
+    renderDownloadList();
+    renderInspector();
+  }
+
+  // Modal helpers
+  function openModal(id) {
+    $(id).classList.remove('hidden');
+  }
+
+  function closeModal(id) {
+    $(id).classList.add('hidden');
+  }
+
+  async function openAddModal(prefillUrl = '', capturedMeta = null) {
+    state.lastProbe = null;
+    state.capturedHeaders = capturedMeta && capturedMeta.customHeaders ? { ...capturedMeta.customHeaders } : null;
+    $('probe-summary').classList.add('hidden');
+    $('probe-status').textContent = '';
+    $('probe-status').className = 'field-hint';
+    $('add-filename').value = (capturedMeta && capturedMeta.fileName) || '';
+    $('add-folder').value = state.settings.downloadDir;
+    $('add-connections').value = state.settings.defaultConnections;
+    $('add-conn-val').textContent = state.settings.defaultConnections;
+    $('add-limit').value = '0';
+    $('add-start-now').checked = true;
+    $('add-referer').value = (state.capturedHeaders && state.capturedHeaders.Referer) || '';
+    $('add-auth').value =
+      state.capturedHeaders && state.capturedHeaders.Cookie
+        ? `Cookie: ${state.capturedHeaders.Cookie}`
+        : (state.capturedHeaders && state.capturedHeaders.Authorization) || '';
+
+    let initialUrl = prefillUrl;
+    if (!initialUrl) {
+      try {
+        initialUrl = await window.icarus.readClipboardUrl();
+      } catch {
+        initialUrl = '';
+      }
+    }
+    $('add-url').value = initialUrl;
+
+    openModal('modal-add');
+    $('add-url').focus();
+    if (initialUrl) {
+      runProbe(initialUrl);
+    }
+  }
+
+  function buildCustomHeadersFromForm() {
+    const headers = state.capturedHeaders ? { ...state.capturedHeaders } : {};
+    const ref = $('add-referer').value.trim();
+    const auth = $('add-auth').value.trim();
+    if (ref) headers.Referer = ref;
+    else delete headers.Referer;
+    if (auth) {
+      if (auth.toLowerCase().startsWith('cookie:')) {
+        headers.Cookie = auth.slice(7).trim();
+      } else {
+        headers.Authorization = auth;
+      }
+    } else {
+      delete headers.Cookie;
+      delete headers.Authorization;
+    }
+    return headers;
+  }
+
+  async function runProbe(urlOverride) {
+    const url = (urlOverride || $('add-url').value || '').trim();
+    if (!url) return;
+
+    const statusEl = $('probe-status');
+    statusEl.textContent = 'Memeriksa ukuran file dan dukungan multi-koneksi...';
+    statusEl.className = 'field-hint';
+    $('btn-probe-url').disabled = true;
+
+    try {
+      const info = await window.icarus.probeUrl(url, buildCustomHeadersFromForm());
+      state.lastProbe = info;
+      $('probe-size').textContent = info.totalSize > 0 ? formatBytes(info.totalSize) : 'Tidak diketahui';
+      $('probe-ranges').textContent = info.acceptRanges ? 'Didukung (Cepat)' : '1 koneksi saja';
+      $('probe-mime').textContent = (info.mimeType || 'octet-stream').split(';')[0];
+      $('probe-summary').classList.remove('hidden');
+
+      if (!$('add-filename').value.trim() && info.fileName) {
+        $('add-filename').value = info.fileName;
+      }
+      const isHtml = (info.mimeType || '').toLowerCase().includes('text/html');
+      if (isHtml) {
+        statusEl.textContent =
+          'Peringatan: URL ini adalah halaman web (HTML), bukan direct link file. Klik tombol Download di browser agar ekstensi menangkap file aslinya.';
+        statusEl.className = 'field-hint warn';
+      } else {
+        statusEl.textContent = info.acceptRanges
+          ? 'Link valid. Server mendukung multi-koneksi paralel & resume.'
+          : 'Link valid. Server hanya mendukung koneksi tunggal.';
+        statusEl.className = 'field-hint ok';
+      }
+    } catch (err) {
+      state.lastProbe = null;
+      $('probe-summary').classList.add('hidden');
+      statusEl.textContent = err.message || 'Gagal memeriksa link';
+      statusEl.className = 'field-hint error';
+    } finally {
+      $('btn-probe-url').disabled = false;
+    }
+  }
+
+  function openSettingsModal() {
+    $('set-folder').value = state.settings.downloadDir;
+    $('set-connections').value = state.settings.defaultConnections;
+    $('set-concurrent').value = state.settings.maxConcurrentDownloads;
+    $('set-global-limit').value =
+      state.settings.globalSpeedLimit > 0
+        ? (state.settings.globalSpeedLimit / (1024 * 1024)).toFixed(1)
+        : '0';
+    $('set-minimize-tray').checked = state.settings.minimizeToTray !== false;
+    $('set-launch-login').checked = Boolean(state.settings.launchAtLogin);
+    $('set-ext-dir').value = state.bridge.extensionDir || '';
+    const st = $('set-bridge-status');
+    if (state.bridge.listening) {
+      st.textContent = `Aktif · Port ${state.bridge.port}`;
+      st.className = 'status-pill pill-completed';
+    } else {
+      st.textContent = 'Offline';
+      st.className = 'status-pill pill-error';
+    }
+    openModal('modal-settings');
+  }
+
+  function openDeleteModal(id) {
+    const task = state.tasks.get(id);
+    if (!task) return;
+    state.deleteTargetId = id;
+    $('delete-target-text').textContent = `Hapus "${task.fileName}" dari daftar unduhan?`;
+    $('delete-from-disk').checked = false;
+    openModal('modal-delete');
+  }
+
+  // Event Wiring
+  function bindEvents() {
+    // Titlebar buttons
+    $('btn-add-url').addEventListener('click', () => openAddModal());
+    $('btn-empty-add').addEventListener('click', () => openAddModal());
+    $('btn-open-settings').addEventListener('click', openSettingsModal);
+    $('status-folder-link').addEventListener('click', openSettingsModal);
+    $('status-bridge-btn').addEventListener('click', openSettingsModal);
+    $('btn-open-ext-folder').addEventListener('click', () => {
+      window.icarus.openExtensionFolder();
+    });
+
+    $('btn-pause-all').addEventListener('click', async () => {
+      await window.icarus.pauseAll();
+      showToast('Semua unduhan aktif dijeda');
+    });
+
+    $('btn-resume-all').addEventListener('click', async () => {
+      await window.icarus.resumeAll();
+      showToast('Melanjutkan unduhan yang dijeda');
+    });
+
+    $('btn-clear-completed').addEventListener('click', async () => {
+      const removed = await window.icarus.clearCompleted();
+      if (removed.length > 0) {
+        showToast(`${removed.length} unduhan selesai dibersihkan`);
+      } else {
+        showToast('Tidak ada unduhan selesai untuk dibersihkan');
+      }
+    });
+
+    // Sidebar filter
+    document.querySelectorAll('.nav-item[data-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.nav-item[data-filter]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.filter = btn.dataset.filter;
+        renderDownloadList();
+      });
+    });
+
+    // Search
+    $('search-input').addEventListener('input', (e) => {
+      state.search = e.target.value;
+      renderDownloadList();
+    });
+
+    // Download list delegation
+    $('download-list').addEventListener('click', async (e) => {
+      const actionBtn = e.target.closest('button[data-action]');
+      if (actionBtn) {
+        e.stopPropagation();
+        const { action, id } = actionBtn.dataset;
+        const task = state.tasks.get(id);
+        if (!task) return;
+
+        try {
+          if (action === 'pause') await window.icarus.pause(id);
+          else if (action === 'resume') await window.icarus.resume(id);
+          else if (action === 'open') await window.icarus.openFile(task.savePath);
+          else if (action === 'folder') await window.icarus.showInFolder(task.savePath);
+          else if (action === 'delete') openDeleteModal(id);
+        } catch (err) {
+          showToast(err.message || 'Gagal menjalankan aksi', 'error');
+        }
+        return;
+      }
+
+      const row = e.target.closest('.download-row');
+      if (row) {
+        state.selectedId = row.dataset.id;
+        $('insp-hash-expected').value = '';
+        renderDownloadList();
+        renderInspector();
+      }
+    });
+
+    // Inspector actions
+    $('insp-btn-close').addEventListener('click', () => {
+      state.selectedId = null;
+      renderDownloadList();
+      renderInspector();
+    });
+
+    $('insp-btn-open').addEventListener('click', async () => {
+      const task = state.tasks.get(state.selectedId);
+      if (!task) return;
+      try {
+        await window.icarus.openFile(task.savePath);
+      } catch (err) {
+        showToast(err.message || 'File tidak dapat dibuka', 'error');
+      }
+    });
+
+    $('insp-btn-folder').addEventListener('click', () => {
+      const task = state.tasks.get(state.selectedId);
+      if (task) window.icarus.showInFolder(task.savePath);
+    });
+
+    $('insp-btn-copy-url').addEventListener('click', async () => {
+      const task = state.tasks.get(state.selectedId);
+      if (!task) return;
+      await window.icarus.copyText(task.url);
+      showToast('URL disalin ke clipboard');
+    });
+
+    $('insp-limit-apply').addEventListener('click', async () => {
+      if (!state.selectedId) return;
+      const mbps = Math.max(0, parseFloat($('insp-limit-input').value) || 0);
+      const bytesPerSec = Math.round(mbps * 1024 * 1024);
+      await window.icarus.setTaskLimit(state.selectedId, bytesPerSec);
+      showToast(bytesPerSec > 0 ? `Batas kecepatan diatur ke ${mbps} MB/s` : 'Batas kecepatan dilepas');
+    });
+
+    $('insp-btn-hash').addEventListener('click', async () => {
+      const id = state.selectedId;
+      if (!id) return;
+      state.hashingId = id;
+      $('insp-btn-hash').disabled = true;
+      $('insp-btn-hash').textContent = 'Menghitung 0%...';
+      try {
+        await window.icarus.verifySha256(id);
+        showToast('SHA-256 selesai dihitung', 'success');
+      } catch (err) {
+        showToast(err.message || 'Gagal menghitung SHA-256', 'error');
+      } finally {
+        state.hashingId = null;
+        renderInspector();
+      }
+    });
+
+    $('insp-hash-expected').addEventListener('input', () => {
+      const task = state.tasks.get(state.selectedId);
+      if (task && task.sha256) evaluateHashComparison(task.sha256);
+    });
+
+    // Modal close buttons & backdrop click
+    document.querySelectorAll('[data-close]').forEach((btn) => {
+      btn.addEventListener('click', () => closeModal(btn.dataset.close));
+    });
+    document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
+      backdrop.addEventListener('click', (e) => {
+        if (e.target === backdrop) backdrop.classList.add('hidden');
+      });
+    });
+
+    // Add Download form
+    $('add-connections').addEventListener('input', (e) => {
+      $('add-conn-val').textContent = e.target.value;
+    });
+
+    $('btn-probe-url').addEventListener('click', () => runProbe());
+
+    $('add-url').addEventListener('paste', () => {
+      setTimeout(() => {
+        const val = $('add-url').value.trim();
+        if (/^https?:\/\/\S+/i.test(val)) runProbe(val);
+      }, 30);
+    });
+
+    $('btn-add-browse').addEventListener('click', async () => {
+      const folder = await window.icarus.chooseFolder($('add-folder').value);
+      if (folder) $('add-folder').value = folder;
+    });
+
+    $('form-add-download').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const url = $('add-url').value.trim();
+      if (!url) return;
+
+      const submitBtn = $('btn-submit-add');
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Menyiapkan...';
+
+      try {
+        const limitMb = Math.max(0, parseFloat($('add-limit').value) || 0);
+        const probeMatches = state.lastProbe && state.lastProbe.originalUrl === url;
+
+        const opts = {
+          url,
+          fileName: $('add-filename').value.trim() || (probeMatches ? state.lastProbe.fileName : undefined),
+          saveDir: $('add-folder').value.trim() || state.settings.downloadDir,
+          connections: parseInt($('add-connections').value, 10) || state.settings.defaultConnections,
+          speedLimit: Math.round(limitMb * 1024 * 1024),
+          startImmediately: $('add-start-now').checked,
+          customHeaders: buildCustomHeadersFromForm(),
+        };
+
+        if (probeMatches) {
+          opts.skipProbe = true;
+          opts.finalUrl = state.lastProbe.finalUrl;
+          opts.totalSize = state.lastProbe.totalSize;
+          opts.acceptRanges = state.lastProbe.acceptRanges;
+          opts.mimeType = state.lastProbe.mimeType;
+          opts.etag = state.lastProbe.etag;
+        }
+
+        const created = await window.icarus.addDownload(opts);
+        state.selectedId = created.id;
+        closeModal('modal-add');
+        showToast(`Ditambahkan: ${created.fileName}`, 'success');
+      } catch (err) {
+        $('probe-status').textContent = err.message || 'Gagal menambahkan unduhan';
+        $('probe-status').className = 'field-hint error';
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Mulai unduh';
+      }
+    });
+
+    // Settings form
+    $('btn-set-browse').addEventListener('click', async () => {
+      const folder = await window.icarus.chooseFolder($('set-folder').value);
+      if (folder) $('set-folder').value = folder;
+    });
+
+    $('form-settings').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const limitMb = Math.max(0, parseFloat($('set-global-limit').value) || 0);
+      const updated = await window.icarus.updateSettings({
+        downloadDir: $('set-folder').value.trim(),
+        defaultConnections: parseInt($('set-connections').value, 10) || 8,
+        maxConcurrentDownloads: parseInt($('set-concurrent').value, 10) || 3,
+        globalSpeedLimit: Math.round(limitMb * 1024 * 1024),
+        minimizeToTray: $('set-minimize-tray').checked,
+        launchAtLogin: $('set-launch-login').checked,
+      });
+      state.settings = updated;
+      renderStats();
+      closeModal('modal-settings');
+      showToast('Pengaturan disimpan', 'success');
+    });
+
+    // Confirm delete
+    $('btn-confirm-delete').addEventListener('click', async () => {
+      const id = state.deleteTargetId;
+      if (!id) return;
+      const deleteFile = $('delete-from-disk').checked;
+      await window.icarus.remove(id, deleteFile);
+      if (state.selectedId === id) state.selectedId = null;
+      state.deleteTargetId = null;
+      closeModal('modal-delete');
+      renderAll();
+      showToast('Unduhan dihapus');
+    });
+
+    // Global Keyboard Shortcuts
+    window.addEventListener('keydown', async (e) => {
+      const tag = document.activeElement && document.activeElement.tagName;
+      const inInput = tag === 'INPUT' || tag === 'TEXTAREA';
+
+      if (e.key === 'Escape') {
+        closeModal('modal-add');
+        closeModal('modal-settings');
+        closeModal('modal-delete');
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        openAddModal();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && !inInput) {
+        const modalOpen = !$('modal-add').classList.contains('hidden');
+        if (!modalOpen) {
+          const clipUrl = await window.icarus.readClipboardUrl();
+          if (clipUrl) {
+            e.preventDefault();
+            openAddModal(clipUrl);
+          }
+        }
+        return;
+      }
+
+      if (!inInput && state.selectedId) {
+        if (e.key === 'Delete') {
+          openDeleteModal(state.selectedId);
+        } else if (e.key === ' ') {
+          e.preventDefault();
+          const task = state.tasks.get(state.selectedId);
+          if (!task) return;
+          if (task.status === 'downloading' || task.status === 'queued') {
+            await window.icarus.pause(task.id);
+          } else if (task.status === 'paused' || task.status === 'error') {
+            await window.icarus.resume(task.id);
+          }
+        }
+      }
+    });
+  }
+
+  // IPC Subscription
+  function subscribeEngineEvents() {
+    window.icarus.onTaskAdded((snapshot) => {
+      state.tasks.set(snapshot.id, snapshot);
+      renderAll();
+    });
+
+    window.icarus.onTaskUpdate((snapshot) => {
+      state.tasks.set(snapshot.id, snapshot);
+      renderDownloadList();
+      if (state.selectedId === snapshot.id) {
+        renderInspector();
+      }
+      renderStats();
+    });
+
+    window.icarus.onTaskRemoved((id) => {
+      state.tasks.delete(id);
+      if (state.selectedId === id) state.selectedId = null;
+      renderAll();
+    });
+
+    window.icarus.onStatsUpdate((stats) => {
+      state.stats = stats;
+      renderStats();
+    });
+
+    window.icarus.onSettingsUpdate((settings) => {
+      state.settings = settings;
+      renderStats();
+    });
+
+    window.icarus.onChecksumProgress(({ id, percent }) => {
+      if (state.hashingId === id && state.selectedId === id) {
+        $('insp-btn-hash').textContent = `Menghitung ${percent}%...`;
+      }
+    });
+
+    window.icarus.onBrowserCaptured((event) => {
+      if (event.mode === 'auto' && event.task) {
+        state.selectedId = event.task.id;
+        renderAll();
+        showToast(`Ditangkap dari Chrome: ${event.task.fileName}`, 'success');
+      } else if (event.mode === 'prompt' && event.payload) {
+        openAddModal(event.payload.url, event.payload);
+        showToast('Link unduhan ditangkap dari Chrome');
+      }
+    });
+
+    // Sparkline tick every 500ms
+    setInterval(() => {
+      pushSpeedSample(state.stats.totalSpeed || 0);
+    }, 500);
+  }
+
+  // Bootstrap
+  async function boot() {
+    bindEvents();
+    subscribeEngineEvents();
+
+    const initial = await window.icarus.getState();
+    state.settings = initial.settings;
+    state.stats = initial.stats;
+    if (initial.bridge) state.bridge = initial.bridge;
+    for (const task of initial.tasks) {
+      state.tasks.set(task.id, task);
+    }
+    pushSpeedSample(0);
+    renderAll();
+  }
+
+  boot();
+})();

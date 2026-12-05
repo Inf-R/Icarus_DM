@@ -1,0 +1,754 @@
+'use strict';
+
+const EventEmitter = require('events');
+const fs = require('fs');
+const fsp = require('fs/promises');
+const path = require('path');
+const { DEFAULT_USER_AGENT, getHttpModule, probeUrl } = require('./utils');
+
+const MIN_CHUNK_SIZE_FOR_MULTI = 512 * 1024; // 512 KB minimum per segment
+const MIN_SPLIT_REMAINING = 2 * 1024 * 1024; // 2 MB minimum remaining to dynamically split
+const MAX_RETRIES_PER_CHUNK = 8;
+const STALL_TIMEOUT_MS = 25000;
+
+/**
+ * Token bucket rate limiter shared by all segments of a download task.
+ */
+class SpeedLimiter {
+  constructor(bytesPerSec = 0) {
+    this.limit = bytesPerSec; // 0 = unlimited
+    this.tokens = bytesPerSec;
+    this.lastRefill = Date.now();
+  }
+
+  setLimit(bytesPerSec) {
+    this.limit = Math.max(0, Number(bytesPerSec) || 0);
+    this.tokens = this.limit;
+    this.lastRefill = Date.now();
+  }
+
+  async consume(bytes, signal) {
+    if (!this.limit || this.limit <= 0) return;
+
+    while (true) {
+      if (signal && signal.aborted) return;
+      const now = Date.now();
+      const elapsedSec = (now - this.lastRefill) / 1000;
+      if (elapsedSec > 0) {
+        this.tokens = Math.min(this.limit, this.tokens + elapsedSec * this.limit);
+        this.lastRefill = now;
+      }
+
+      if (this.tokens >= bytes) {
+        this.tokens -= bytes;
+        return;
+      }
+
+      const deficit = bytes - this.tokens;
+      const waitMs = Math.min(500, Math.max(15, Math.ceil((deficit / this.limit) * 1000)));
+      await sleepAbortable(waitMs, signal);
+    }
+  }
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal && signal.aborted) return resolve();
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+class DownloadTask extends EventEmitter {
+  constructor(data) {
+    super();
+    this.id = data.id;
+    this.url = data.url;
+    this.finalUrl = data.finalUrl || data.url;
+    this.fileName = data.fileName || 'download.bin';
+    this.savePath = data.savePath;
+    this.tempPath = data.tempPath || `${data.savePath}.icarus`;
+    this.totalSize = data.totalSize || 0;
+    this.acceptRanges = Boolean(data.acceptRanges);
+    this.mimeType = data.mimeType || 'application/octet-stream';
+    this.etag = data.etag || null;
+    this.customHeaders = data.customHeaders || {};
+    this.connections = Math.max(1, Math.min(16, Number(data.connections) || 8));
+    this.speedLimit = Math.max(0, Number(data.speedLimit) || 0); // bytes/sec, 0 = unlimited
+    this.status = data.status || 'queued'; // queued | probing | downloading | paused | completed | error | cancelled
+    this.error = data.error || null;
+    this.sha256 = data.sha256 || null;
+    this.createdAt = data.createdAt || Date.now();
+    this.completedAt = data.completedAt || null;
+
+    // Segments: [{ id, start, end, downloaded, status, speed }]
+    this.segments = Array.isArray(data.segments) ? data.segments.map((s) => ({ ...s })) : [];
+    this.downloadedBytes = data.downloadedBytes || this._sumDownloaded();
+
+    // Runtime state (not persisted)
+    this._abortController = null;
+    this._fileHandle = null;
+    this._writeQueue = Promise.resolve();
+    this._activeWorkers = 0;
+    this._speedSamples = []; // { time, bytes }
+    this._speedBytesSinceLastTick = 0;
+    this._currentSpeed = 0;
+    this._progressTimer = null;
+    this._limiter = new SpeedLimiter(this.speedLimit);
+    this._nextSegmentId = this.segments.reduce((m, s) => Math.max(m, s.id + 1), 0);
+  }
+
+  _sumDownloaded() {
+    if (this.segments.length === 0) return this.downloadedBytes || 0;
+    return this.segments.reduce((sum, s) => sum + (s.downloaded || 0), 0);
+  }
+
+  setSpeedLimit(bytesPerSec) {
+    this.speedLimit = Math.max(0, Number(bytesPerSec) || 0);
+    this._limiter.setLimit(this.speedLimit);
+  }
+
+  toJSON() {
+    return {
+      id: this.id,
+      url: this.url,
+      finalUrl: this.finalUrl,
+      fileName: this.fileName,
+      savePath: this.savePath,
+      tempPath: this.tempPath,
+      totalSize: this.totalSize,
+      acceptRanges: this.acceptRanges,
+      mimeType: this.mimeType,
+      etag: this.etag,
+      customHeaders: this.customHeaders,
+      connections: this.connections,
+      speedLimit: this.speedLimit,
+      status: this.status,
+      error: this.error,
+      sha256: this.sha256,
+      createdAt: this.createdAt,
+      completedAt: this.completedAt,
+      downloadedBytes: this.downloadedBytes,
+      segments: this.segments.map((s) => ({
+        id: s.id,
+        start: s.start,
+        end: s.end,
+        downloaded: s.downloaded,
+        status: s.status === 'downloading' ? 'paused' : s.status,
+      })),
+    };
+  }
+
+  getSnapshot() {
+    const total = this.totalSize;
+    const downloaded = this.segments.length > 0 ? this._sumDownloaded() : this.downloadedBytes;
+    const percent = total > 0 ? Math.min(100, (downloaded / total) * 100) : this.status === 'completed' ? 100 : 0;
+    const remaining = total > 0 ? Math.max(0, total - downloaded) : 0;
+    const eta = this.status === 'downloading' && this._currentSpeed > 0 && total > 0 ? remaining / this._currentSpeed : null;
+
+    return {
+      id: this.id,
+      url: this.url,
+      finalUrl: this.finalUrl,
+      fileName: this.fileName,
+      savePath: this.savePath,
+      totalSize: this.totalSize,
+      downloadedBytes: downloaded,
+      percent: Number(percent.toFixed(2)),
+      speed: this.status === 'downloading' ? this._currentSpeed : 0,
+      eta,
+      acceptRanges: this.acceptRanges,
+      mimeType: this.mimeType,
+      connections: this.connections,
+      activeConnections: this.status === 'downloading' ? this._activeWorkers : 0,
+      speedLimit: this.speedLimit,
+      status: this.status,
+      error: this.error,
+      sha256: this.sha256,
+      createdAt: this.createdAt,
+      completedAt: this.completedAt,
+      segments: this.segments.map((s) => {
+        const segSize = s.end >= s.start ? s.end - s.start + 1 : 0;
+        return {
+          id: s.id,
+          start: s.start,
+          end: s.end,
+          size: segSize,
+          downloaded: s.downloaded,
+          percent: segSize > 0 ? Math.min(100, (s.downloaded / segSize) * 100) : 0,
+          status: s.status,
+        };
+      }),
+    };
+  }
+
+  async start() {
+    if (this.status === 'downloading' || this.status === 'completed') return;
+
+    this.error = null;
+    this._abortController = new AbortController();
+    const signal = this._abortController.signal;
+
+    try {
+      // Probe if we haven't probed yet (e.g. direct add)
+      if (!this.totalSize && this.segments.length === 0) {
+        this.status = 'probing';
+        this.emit('stateChange', this.getSnapshot());
+        const info = await probeUrl(this.url, this.customHeaders);
+        if (signal.aborted) return;
+        this.finalUrl = info.finalUrl;
+        this.totalSize = info.totalSize;
+        this.acceptRanges = info.acceptRanges;
+        this.mimeType = info.mimeType;
+        this.etag = info.etag;
+      }
+
+      this.status = 'downloading';
+      this._speedSamples = [];
+      this._speedBytesSinceLastTick = 0;
+      this._currentSpeed = 0;
+      this._startProgressTicker();
+      this.emit('stateChange', this.getSnapshot());
+
+      await fsp.mkdir(path.dirname(this.savePath), { recursive: true });
+
+      const canMulti =
+        this.acceptRanges &&
+        this.totalSize > 0 &&
+        this.totalSize >= MIN_CHUNK_SIZE_FOR_MULTI * 2 &&
+        this.connections > 1;
+
+      if (canMulti || (this.acceptRanges && this.totalSize > 0)) {
+        await this._runSegmentedDownload(signal);
+      } else {
+        await this._runSingleStreamDownload(signal);
+      }
+    } catch (err) {
+      if (signal.aborted || this.status === 'paused' || this.status === 'cancelled') {
+        return;
+      }
+      this.status = 'error';
+      this.error = err.message || 'Gagal mengunduh file';
+      this._stopProgressTicker();
+      await this._closeFileHandle();
+      this.emit('stateChange', this.getSnapshot());
+    }
+  }
+
+  async pause() {
+    if (this.status !== 'downloading' && this.status !== 'probing' && this.status !== 'queued') return;
+    this.status = 'paused';
+    if (this._abortController) {
+      this._abortController.abort();
+    }
+    this._stopProgressTicker();
+    this._currentSpeed = 0;
+    this._activeWorkers = 0;
+    for (const seg of this.segments) {
+      if (seg.status === 'downloading') seg.status = 'paused';
+    }
+    await this._flushAndClose();
+    this.downloadedBytes = this._sumDownloaded();
+    this.emit('stateChange', this.getSnapshot());
+  }
+
+  async cancel(deleteTemp = true) {
+    this.status = 'cancelled';
+    if (this._abortController) {
+      this._abortController.abort();
+    }
+    this._stopProgressTicker();
+    this._currentSpeed = 0;
+    this._activeWorkers = 0;
+    await this._flushAndClose();
+    if (deleteTemp && this.tempPath && fs.existsSync(this.tempPath)) {
+      try {
+        await fsp.unlink(this.tempPath);
+      } catch {
+        // ignore
+      }
+    }
+    this.emit('stateChange', this.getSnapshot());
+  }
+
+  async _runSegmentedDownload(signal) {
+    // Initialize segments on first start
+    if (this.segments.length === 0) {
+      const effectiveConns = Math.max(
+        1,
+        Math.min(this.connections, Math.floor(this.totalSize / MIN_CHUNK_SIZE_FOR_MULTI) || 1)
+      );
+      const chunkSize = Math.floor(this.totalSize / effectiveConns);
+      this.segments = [];
+      for (let i = 0; i < effectiveConns; i++) {
+        const start = i * chunkSize;
+        const end = i === effectiveConns - 1 ? this.totalSize - 1 : (i + 1) * chunkSize - 1;
+        this.segments.push({
+          id: i,
+          start,
+          end,
+          downloaded: 0,
+          status: 'pending',
+        });
+      }
+      this._nextSegmentId = effectiveConns;
+    }
+
+    // Open or create pre-allocated .icarus file
+    const tempExists = fs.existsSync(this.tempPath);
+    if (tempExists) {
+      this._fileHandle = await fsp.open(this.tempPath, 'r+');
+      const stat = await this._fileHandle.stat();
+      if (stat.size !== this.totalSize) {
+        await this._fileHandle.truncate(this.totalSize);
+      }
+    } else {
+      // If temp file was deleted externally, reset segment progress
+      for (const seg of this.segments) {
+        seg.downloaded = 0;
+        seg.status = 'pending';
+      }
+      this._fileHandle = await fsp.open(this.tempPath, 'w+');
+      await this._fileHandle.truncate(this.totalSize);
+    }
+
+    // Worker pool loop with IDM-style dynamic work stealing
+    const workerErrors = [];
+    const maxWorkers = Math.min(this.connections, Math.max(this.segments.length, this.connections));
+
+    const pickNextSegment = () => {
+      // 1. Pick any unstarted/paused/errored segment
+      const pending = this.segments.find(
+        (s) => (s.status === 'pending' || s.status === 'paused' || s.status === 'error') && s.start + s.downloaded <= s.end
+      );
+      if (pending) return pending;
+
+      // 2. Dynamic segmentation (work stealing): split the active segment with largest remaining bytes
+      let largest = null;
+      let maxRemaining = 0;
+      for (const seg of this.segments) {
+        if (seg.status === 'downloading') {
+          const rem = seg.end - (seg.start + seg.downloaded) + 1;
+          if (rem > maxRemaining) {
+            maxRemaining = rem;
+            largest = seg;
+          }
+        }
+      }
+
+      if (largest && maxRemaining >= MIN_SPLIT_REMAINING * 2 && this.segments.length < this.connections * 3) {
+        const currentPos = largest.start + largest.downloaded;
+        const splitPoint = currentPos + Math.floor(maxRemaining / 2);
+        const newSeg = {
+          id: this._nextSegmentId++,
+          start: splitPoint,
+          end: largest.end,
+          downloaded: 0,
+          status: 'pending',
+        };
+        largest.end = splitPoint - 1;
+        this.segments.push(newSeg);
+        // Keep segments ordered visually by start offset
+        this.segments.sort((a, b) => a.start - b.start);
+        return newSeg;
+      }
+
+      return null;
+    };
+
+    const runWorker = async () => {
+      while (!signal.aborted) {
+        const seg = pickNextSegment();
+        if (!seg) break;
+
+        seg.status = 'downloading';
+        this._activeWorkers += 1;
+        try {
+          await this._downloadSegmentWithRetry(seg, signal);
+        } catch (err) {
+          if (!signal.aborted) {
+            seg.status = 'error';
+            workerErrors.push(err);
+            // Abort other workers if a segment permanently failed after all retries
+            this._abortController.abort();
+          }
+        } finally {
+          this._activeWorkers = Math.max(0, this._activeWorkers - 1);
+        }
+      }
+    };
+
+    const workers = [];
+    for (let i = 0; i < maxWorkers; i++) {
+      workers.push(runWorker());
+    }
+
+    await Promise.all(workers);
+
+    if (signal.aborted) {
+      if (workerErrors.length > 0 && this.status === 'downloading') {
+        throw workerErrors[0];
+      }
+      return;
+    }
+
+    // Verify all segments completed
+    const allDone = this.segments.every((s) => s.start + s.downloaded > s.end);
+    if (!allDone) {
+      throw new Error('Beberapa segmen belum selesai diunduh');
+    }
+
+    await this._finalizeDownload();
+  }
+
+  async _downloadSegmentWithRetry(seg, signal) {
+    let attempt = 0;
+
+    while (!signal.aborted) {
+      const rangeStart = seg.start + seg.downloaded;
+      if (rangeStart > seg.end) {
+        seg.status = 'completed';
+        return;
+      }
+
+      try {
+        await this._streamSegmentRange(seg, rangeStart, signal);
+        // Check whether segment actually finished (taking dynamic split updates into account)
+        if (seg.start + seg.downloaded > seg.end) {
+          seg.status = 'completed';
+          return;
+        }
+        if (signal.aborted) return;
+        // Stream ended slightly early without completing range — treat as transient drop
+        throw new Error('Koneksi terputus sebelum segmen selesai');
+      } catch (err) {
+        if (signal.aborted) return;
+        attempt += 1;
+        if (attempt > MAX_RETRIES_PER_CHUNK) {
+          throw new Error(`Segmen #${seg.id + 1} gagal setelah ${MAX_RETRIES_PER_CHUNK} percobaan: ${err.message}`);
+        }
+        const backoffMs = Math.min(10000, 1000 * Math.pow(2, attempt - 1));
+        await sleepAbortable(backoffMs, signal);
+      }
+    }
+  }
+
+  _streamSegmentRange(seg, rangeStart, signal) {
+    return new Promise((resolve, reject) => {
+      const mod = getHttpModule(this.finalUrl);
+      const parsed = new URL(this.finalUrl);
+
+      const headers = {
+        'User-Agent': DEFAULT_USER_AGENT,
+        Accept: '*/*',
+        'Accept-Encoding': 'identity',
+        Range: `bytes=${rangeStart}-${seg.end}`,
+        ...this.customHeaders,
+      };
+
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(stallTimer);
+        signal.removeEventListener('abort', onAbort);
+        if (err) reject(err);
+        else resolve();
+      };
+
+      let stallTimer = setTimeout(() => {
+        req.destroy(new Error('Koneksi macet (stall timeout)'));
+      }, STALL_TIMEOUT_MS);
+
+      const resetStall = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          req.destroy(new Error('Koneksi macet (stall timeout)'));
+        }, STALL_TIMEOUT_MS);
+      };
+
+      const req = mod.request(parsed, { method: 'GET', headers }, (res) => {
+        if (res.statusCode !== 206 && res.statusCode !== 200) {
+          res.resume();
+          return done(new Error(`HTTP ${res.statusCode} saat mengunduh segmen`));
+        }
+
+        // If server returned 200 instead of 206 on a ranged request > 0, abort
+        if (res.statusCode === 200 && rangeStart > 0) {
+          res.resume();
+          return done(new Error('Server tidak menghormati header Range (HTTP 200)'));
+        }
+
+        res.on('data', (chunk) => {
+          resetStall();
+          if (signal.aborted) {
+            res.destroy();
+            return;
+          }
+
+          // Re-check dynamic seg.end boundary (may have been shortened by work stealing!)
+          const currentWritePos = seg.start + seg.downloaded;
+          const remainingAllowed = seg.end - currentWritePos + 1;
+          if (remainingAllowed <= 0) {
+            res.destroy();
+            return done();
+          }
+
+          const slice = chunk.length > remainingAllowed ? chunk.subarray(0, remainingAllowed) : chunk;
+          const writeLength = slice.length;
+          const writePos = currentWritePos;
+
+          // Update counters immediately so dynamic splitter sees exact offset
+          seg.downloaded += writeLength;
+          this.downloadedBytes += writeLength;
+          this._speedBytesSinceLastTick += writeLength;
+
+          // Pause stream while writing & rate-limiting to keep memory bounded
+          res.pause();
+
+          this._enqueueWrite(slice, writePos)
+            .then(() => this._limiter.consume(writeLength, signal))
+            .then(() => {
+              if (signal.aborted) {
+                res.destroy();
+                return done();
+              }
+              if (seg.start + seg.downloaded > seg.end) {
+                res.destroy();
+                return done();
+              }
+              res.resume();
+            })
+            .catch((writeErr) => {
+              res.destroy();
+              done(writeErr);
+            });
+        });
+
+        res.on('end', () => done());
+        res.on('close', () => {
+          if (!settled) {
+            if (signal.aborted || seg.start + seg.downloaded > seg.end) {
+              done();
+            } else {
+              done(new Error('Stream ditutup oleh server sebelum selesai'));
+            }
+          }
+        });
+        res.on('error', (err) => done(err));
+      });
+
+      const onAbort = () => {
+        req.destroy();
+        done();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      req.on('error', (err) => {
+        if (signal.aborted) return done();
+        done(err);
+      });
+
+      req.end();
+    });
+  }
+
+  _enqueueWrite(buffer, position) {
+    // Copy slice so underlying socket buffer can be safely reused
+    const copy = Buffer.from(buffer);
+    this._writeQueue = this._writeQueue.then(async () => {
+      if (!this._fileHandle) return;
+      await this._fileHandle.write(copy, 0, copy.length, position);
+    });
+    return this._writeQueue;
+  }
+
+  /**
+   * Fallback mode when server doesn't support HTTP Range requests.
+   */
+  async _runSingleStreamDownload(signal) {
+    this.segments = [
+      {
+        id: 0,
+        start: 0,
+        end: this.totalSize > 0 ? this.totalSize - 1 : -1,
+        downloaded: 0,
+        status: 'downloading',
+      },
+    ];
+    this.downloadedBytes = 0;
+    this._activeWorkers = 1;
+
+    await new Promise((resolve, reject) => {
+      const mod = getHttpModule(this.finalUrl);
+      const parsed = new URL(this.finalUrl);
+      const outStream = fs.createWriteStream(this.tempPath);
+      const headers = {
+        'User-Agent': DEFAULT_USER_AGENT,
+        Accept: '*/*',
+        'Accept-Encoding': 'identity',
+        ...this.customHeaders,
+      };
+
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        this._activeWorkers = 0;
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const req = mod.request(parsed, { method: 'GET', headers }, (res) => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          outStream.close();
+          return done(new Error(`HTTP ${res.statusCode}`));
+        }
+
+        const cl = Number(res.headers['content-length']);
+        if (!this.totalSize && Number.isFinite(cl) && cl > 0) {
+          this.totalSize = cl;
+          this.segments[0].end = cl - 1;
+        }
+
+        res.on('data', (chunk) => {
+          if (signal.aborted) {
+            res.destroy();
+            return;
+          }
+          this.downloadedBytes += chunk.length;
+          this.segments[0].downloaded = this.downloadedBytes;
+          this._speedBytesSinceLastTick += chunk.length;
+
+          const canContinue = outStream.write(chunk);
+          if (!canContinue || this._limiter.limit > 0) {
+            res.pause();
+            Promise.resolve()
+              .then(() => (canContinue ? null : new Promise((r) => outStream.once('drain', r))))
+              .then(() => this._limiter.consume(chunk.length, signal))
+              .then(() => {
+                if (!signal.aborted) res.resume();
+              })
+              .catch((e) => done(e));
+          }
+        });
+
+        res.on('end', () => {
+          outStream.end(() => {
+            this.segments[0].status = 'completed';
+            if (!this.totalSize) this.totalSize = this.downloadedBytes;
+            done();
+          });
+        });
+        res.on('error', (err) => {
+          outStream.destroy();
+          done(err);
+        });
+      });
+
+      const onAbort = () => {
+        req.destroy();
+        outStream.destroy();
+        done();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      req.on('error', (err) => {
+        outStream.destroy();
+        if (signal.aborted) return done();
+        done(err);
+      });
+
+      req.end();
+    });
+
+    if (signal.aborted) return;
+    await this._finalizeDownload();
+  }
+
+  async _finalizeDownload() {
+    await this._flushAndClose();
+    // Rename .icarus temporary file to final savePath
+    if (fs.existsSync(this.tempPath)) {
+      if (fs.existsSync(this.savePath)) {
+        await fsp.unlink(this.savePath);
+      }
+      await fsp.rename(this.tempPath, this.savePath);
+    }
+
+    this._stopProgressTicker();
+    this._currentSpeed = 0;
+    this._activeWorkers = 0;
+    this.downloadedBytes = this.totalSize || this.downloadedBytes;
+    for (const seg of this.segments) {
+      seg.status = 'completed';
+    }
+    this.status = 'completed';
+    this.completedAt = Date.now();
+    this.emit('stateChange', this.getSnapshot());
+  }
+
+  async _flushAndClose() {
+    try {
+      await this._writeQueue;
+    } catch {
+      // ignore pending write errors on abort
+    }
+    await this._closeFileHandle();
+  }
+
+  async _closeFileHandle() {
+    if (this._fileHandle) {
+      const fh = this._fileHandle;
+      this._fileHandle = null;
+      try {
+        await fh.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  _startProgressTicker() {
+    this._stopProgressTicker();
+    this._progressTimer = setInterval(() => {
+      const now = Date.now();
+      const delta = this._speedBytesSinceLastTick;
+      this._speedBytesSinceLastTick = 0;
+
+      this._speedSamples.push({ time: now, bytes: delta });
+      // Keep 2.5-second rolling window for smooth speed readout
+      const cutoff = now - 2500;
+      while (this._speedSamples.length > 0 && this._speedSamples[0].time < cutoff) {
+        this._speedSamples.shift();
+      }
+
+      const windowBytes = this._speedSamples.reduce((s, x) => s + x.bytes, 0);
+      const oldest = this._speedSamples.length > 0 ? this._speedSamples[0].time : now - 150;
+      const elapsedSec = Math.max(0.25, (now - oldest) / 1000);
+      this._currentSpeed = Math.round(windowBytes / elapsedSec);
+
+      this.emit('progress', this.getSnapshot());
+    }, 150);
+  }
+
+  _stopProgressTicker() {
+    if (this._progressTimer) {
+      clearInterval(this._progressTimer);
+      this._progressTimer = null;
+    }
+  }
+}
+
+module.exports = {
+  DownloadTask,
+};

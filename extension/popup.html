@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <title>Icarus DM Integration</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="popup">
+    <header class="header">
+      <div class="brand">
+        <span class="brand-mark">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2L4.5 13.5H11L9.5 22L19.5 10.5H13L12 2Z" fill="currentColor" />
+          </svg>
+        </span>
+        <div>
+          <h1>Icarus DM</h1>
+          <span class="sub">Integrasi Chrome</span>
+        </div>
+      </div>
+      <div id="conn-badge" class="conn-badge offline">Memeriksa...</div>
+    </header>
+
+    <section id="live-bar" class="live-bar hidden">
+      <span id="live-active">0 aktif</span>
+      <strong id="live-speed">0 B/s</strong>
+    </section>
+
+    <section class="card">
+      <label class="toggle-row">
+        <div class="toggle-text">
+          <strong>Tangkap unduhan otomatis</strong>
+          <span>Alihkan unduhan browser ke Icarus DM</span>
+        </div>
+        <input id="opt-enabled" type="checkbox" class="switch" />
+      </label>
+
+      <div class="divider"></div>
+
+      <label class="toggle-row">
+        <div class="toggle-text">
+          <strong>Unduh langsung tanpa dialog</strong>
+          <span>Jika mati, tampilkan jendela konfirmasi dulu</span>
+        </div>
+        <input id="opt-autostart" type="checkbox" class="switch" />
+      </label>
+
+      <div class="divider"></div>
+
+      <div class="select-row">
+        <label for="opt-minsize">Ukuran file minimal</label>
+        <select id="opt-minsize">
+          <option value="0">Semua file (0 MB)</option>
+          <option value="1">≥ 1 MB (Disarankan)</option>
+          <option value="5">≥ 5 MB</option>
+          <option value="10">≥ 10 MB</option>
+          <option value="50">≥ 50 MB</option>
+        </select>
+      </div>
+    </section>
+
+    <section class="card">
+      <label class="field-label" for="quick-url">Kirim direct link cepat</label>
+      <form id="quick-form" class="quick-row">
+        <input id="quick-url" type="url" placeholder="https://example.com/file.iso" required />
+        <button type="submit" id="btn-send" class="btn-primary">Kirim</button>
+      </form>
+      <div id="quick-feedback" class="feedback"></div>
+    </section>
+
+    <details class="advanced">
+      <summary>Filter domain pengecualian</summary>
+      <div class="adv-body">
+        <label class="field-label" for="opt-excluded">Abaikan domain (pisahkan koma)</label>
+        <input id="opt-excluded" type="text" placeholder="contoh: intranet.local, bank.co.id" />
+        <button id="btn-save-excluded" type="button" class="btn-secondary">Simpan pengecualian</button>
+      </div>
+    </details>
+
+    <footer class="footer">
+      Klik kanan pada link apa saja → <strong>Unduh dengan Icarus DM</strong>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

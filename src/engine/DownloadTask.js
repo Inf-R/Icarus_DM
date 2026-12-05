@@ -488,7 +488,7 @@ class DownloadTask extends EventEmitter {
 
         res.on('data', (chunk) => {
           resetStall();
-          if (signal.aborted) {
+          if (signal.aborted || !this._fileHandle || this.status !== 'downloading') {
             res.destroy();
             return;
           }

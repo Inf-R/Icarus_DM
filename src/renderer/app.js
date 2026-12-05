@@ -196,6 +196,158 @@
     return `<div class="mini-seg-track">${slots}</div>`;
   }
 
+  function getPrimaryActionMeta(status) {
+    if (status === 'downloading' || status === 'probing' || status === 'queued') {
+      return { action: 'pause', title: 'Jeda', label: '⏸' };
+    }
+    if (status === 'paused' || status === 'error') {
+      return { action: 'resume', title: 'Lanjutkan', label: '▶' };
+    }
+    if (status === 'completed') {
+      return { action: 'open', title: 'Buka file', label: '↗' };
+    }
+    return null;
+  }
+
+  function createDownloadRowElement(t) {
+    const row = document.createElement('div');
+    row.className = 'download-row';
+    row.dataset.id = t.id;
+    row.innerHTML = `
+      <div class="cell-name">
+        <div class="file-title"></div>
+        <div class="file-sub">
+          <span class="status-pill"></span>
+          <span class="conn-info"></span>
+        </div>
+      </div>
+      <div class="cell-num cell-size"></div>
+      <div class="progress-col">
+        <div class="progress-meta">
+          <span class="prog-pct"></span>
+          <span class="prog-bytes"></span>
+        </div>
+        <div class="mini-seg-track"></div>
+      </div>
+      <div class="cell-speed"></div>
+      <div class="cell-num cell-eta"></div>
+      <div class="row-actions">
+        <button type="button" class="icon-btn btn-primary-action" data-id="${t.id}"></button>
+        <button type="button" class="icon-btn" data-action="folder" data-id="${t.id}" title="Tampilkan di folder">📁</button>
+        <button type="button" class="icon-btn danger" data-action="delete" data-id="${t.id}" title="Hapus">✕</button>
+      </div>
+    `;
+    return row;
+  }
+
+  function patchMiniSegTrack(trackEl, task) {
+    const segs = task.segments && task.segments.length > 0 ? task.segments : null;
+    const fillClass =
+      task.status === 'completed'
+        ? 'completed'
+        : task.status === 'paused'
+          ? 'paused'
+          : task.status === 'error'
+            ? 'error'
+            : '';
+
+    if (!segs || !task.totalSize) {
+      if (trackEl.childElementCount !== 1) {
+        trackEl.innerHTML = '<div class="mini-seg-slot" style="flex:1"><div class="mini-seg-fill"></div></div>';
+      }
+      const fill = trackEl.firstElementChild.firstElementChild;
+      fill.className = `mini-seg-fill ${fillClass}`;
+      fill.style.width = `${task.percent}%`;
+      return;
+    }
+
+    const total = task.totalSize || 1;
+    if (trackEl.childElementCount !== segs.length) {
+      trackEl.innerHTML = segs
+        .map(() => '<div class="mini-seg-slot"><div class="mini-seg-fill"></div></div>')
+        .join('');
+    }
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const slot = trackEl.children[i];
+      const fill = slot.firstElementChild;
+      const weight = Math.max(1, (s.size / total) * 100);
+      const cls = s.status === 'completed' ? 'completed' : fillClass;
+      slot.style.flex = String(weight);
+      fill.className = `mini-seg-fill ${cls}`;
+      fill.style.width = `${s.percent.toFixed(1)}%`;
+    }
+  }
+
+  function updateDownloadRowElement(row, t) {
+    const isSelected = t.id === state.selectedId;
+    row.classList.toggle('selected', isSelected);
+
+    const sizeText = t.totalSize > 0 ? formatBytes(t.totalSize) : formatBytes(t.downloadedBytes);
+    const downloadedText =
+      t.totalSize > 0
+        ? `${formatBytes(t.downloadedBytes)} / ${formatBytes(t.totalSize)}`
+        : formatBytes(t.downloadedBytes);
+    const speedText = t.status === 'downloading' ? formatSpeed(t.speed) : statusLabel(t.status);
+    const etaText = t.status === 'downloading' ? formatEta(t.eta) : '—';
+
+    const connInfo =
+      t.status === 'downloading'
+        ? `${t.activeConnections} koneksi aktif`
+        : t.status === 'error'
+          ? t.error || 'Terjadi kesalahan'
+          : t.acceptRanges
+            ? `${t.connections} segmen`
+            : 'Koneksi tunggal';
+
+    const titleEl = row.querySelector('.file-title');
+    if (titleEl.textContent !== t.fileName) {
+      titleEl.textContent = t.fileName;
+      titleEl.title = t.fileName;
+    }
+
+    const pillEl = row.querySelector('.status-pill');
+    const expectedPillClass = `status-pill pill-${t.status}`;
+    if (pillEl.className !== expectedPillClass) {
+      pillEl.className = expectedPillClass;
+      pillEl.textContent = statusLabel(t.status);
+    }
+
+    const connEl = row.querySelector('.conn-info');
+    if (connEl.textContent !== connInfo) {
+      connEl.textContent = connInfo;
+      connEl.title = connInfo;
+    }
+
+    const sizeEl = row.querySelector('.cell-size');
+    if (sizeEl.textContent !== sizeText) sizeEl.textContent = sizeText;
+
+    row.querySelector('.prog-pct').textContent = `${t.percent.toFixed(1)}%`;
+    row.querySelector('.prog-bytes').textContent = downloadedText;
+    patchMiniSegTrack(row.querySelector('.mini-seg-track'), t);
+
+    const speedEl = row.querySelector('.cell-speed');
+    speedEl.textContent = speedText;
+    speedEl.classList.toggle('idle', t.status !== 'downloading');
+
+    row.querySelector('.cell-eta').textContent = etaText;
+
+    // Update primary action button IN PLACE so clicks are never lost mid-mousedown/mouseup
+    const primaryBtn = row.querySelector('.btn-primary-action');
+    const meta = getPrimaryActionMeta(t.status);
+    if (meta) {
+      primaryBtn.classList.remove('hidden');
+      if (primaryBtn.dataset.action !== meta.action) {
+        primaryBtn.dataset.action = meta.action;
+        primaryBtn.title = meta.title;
+        primaryBtn.textContent = meta.label;
+      }
+    } else {
+      primaryBtn.classList.add('hidden');
+      primaryBtn.removeAttribute('data-action');
+    }
+  }
+
   function renderDownloadList() {
     const listEl = $('download-list');
     const emptyEl = $('empty-state');
@@ -219,63 +371,36 @@
 
     emptyEl.classList.add('hidden');
 
-    listEl.innerHTML = items
-      .map((t) => {
-        const isSelected = t.id === state.selectedId;
-        const sizeText = t.totalSize > 0 ? formatBytes(t.totalSize) : formatBytes(t.downloadedBytes);
-        const downloadedText =
-          t.totalSize > 0
-            ? `${formatBytes(t.downloadedBytes)} / ${formatBytes(t.totalSize)}`
-            : formatBytes(t.downloadedBytes);
-        const speedText = t.status === 'downloading' ? formatSpeed(t.speed) : statusLabel(t.status);
-        const etaText = t.status === 'downloading' ? formatEta(t.eta) : '—';
+    // Index existing DOM rows by task id to preserve nodes across 150ms progress ticks
+    const existingRows = new Map();
+    for (const child of Array.from(listEl.children)) {
+      if (child.dataset && child.dataset.id) {
+        existingRows.set(child.dataset.id, child);
+      }
+    }
 
-        const connInfo =
-          t.status === 'downloading'
-            ? `${t.activeConnections} koneksi aktif`
-            : t.status === 'error'
-              ? t.error || 'Terjadi kesalahan'
-              : t.acceptRanges
-                ? `${t.connections} segmen`
-                : 'Koneksi tunggal';
+    const activeIds = new Set(items.map((t) => t.id));
+    for (const [id, el] of existingRows.entries()) {
+      if (!activeIds.has(id)) {
+        el.remove();
+        existingRows.delete(id);
+      }
+    }
 
-        let primaryAction = '';
-        if (t.status === 'downloading' || t.status === 'probing' || t.status === 'queued') {
-          primaryAction = `<button class="icon-btn" data-action="pause" data-id="${t.id}" title="Jeda">⏸</button>`;
-        } else if (t.status === 'paused' || t.status === 'error') {
-          primaryAction = `<button class="icon-btn" data-action="resume" data-id="${t.id}" title="Lanjutkan">▶</button>`;
-        } else if (t.status === 'completed') {
-          primaryAction = `<button class="icon-btn" data-action="open" data-id="${t.id}" title="Buka file">↗</button>`;
-        }
+    for (let i = 0; i < items.length; i++) {
+      const task = items[i];
+      let row = existingRows.get(task.id);
+      if (!row) {
+        row = createDownloadRowElement(task);
+      }
+      updateDownloadRowElement(row, task);
 
-        return `
-          <div class="download-row${isSelected ? ' selected' : ''}" data-id="${t.id}">
-            <div class="cell-name">
-              <div class="file-title" title="${escapeHtml(t.fileName)}">${escapeHtml(t.fileName)}</div>
-              <div class="file-sub">
-                <span class="status-pill pill-${t.status}">${statusLabel(t.status)}</span>
-                <span title="${escapeHtml(connInfo)}">${escapeHtml(connInfo)}</span>
-              </div>
-            </div>
-            <div class="cell-num">${sizeText}</div>
-            <div class="progress-col">
-              <div class="progress-meta">
-                <span>${t.percent.toFixed(1)}%</span>
-                <span>${downloadedText}</span>
-              </div>
-              ${renderSegmentMiniBar(t)}
-            </div>
-            <div class="cell-speed${t.status !== 'downloading' ? ' idle' : ''}">${speedText}</div>
-            <div class="cell-num">${etaText}</div>
-            <div class="row-actions">
-              ${primaryAction}
-              <button class="icon-btn" data-action="folder" data-id="${t.id}" title="Tampilkan di folder">📁</button>
-              <button class="icon-btn danger" data-action="delete" data-id="${t.id}" title="Hapus">✕</button>
-            </div>
-          </div>
-        `;
-      })
-      .join('');
+      // Only move DOM node if its position actually changed (never disturb element under cursor)
+      const currentAtIndex = listEl.children[i];
+      if (currentAtIndex !== row) {
+        listEl.insertBefore(row, currentAtIndex || null);
+      }
+    }
   }
 
   // Rendering: Bottom Inspector
@@ -294,6 +419,19 @@
     const pill = $('insp-status-pill');
     pill.textContent = statusLabel(task.status);
     pill.className = `status-pill pill-${task.status}`;
+
+    const toggleBtn = $('insp-btn-toggle');
+    if (task.status === 'downloading' || task.status === 'probing' || task.status === 'queued') {
+      toggleBtn.classList.remove('hidden');
+      toggleBtn.textContent = 'Jeda';
+      toggleBtn.dataset.mode = 'pause';
+    } else if (task.status === 'paused' || task.status === 'error') {
+      toggleBtn.classList.remove('hidden');
+      toggleBtn.textContent = 'Lanjutkan';
+      toggleBtn.dataset.mode = 'resume';
+    } else {
+      toggleBtn.classList.add('hidden');
+    }
 
     $('insp-btn-open').classList.toggle('hidden', task.status !== 'completed');
     $('insp-savepath').textContent = task.savePath;
@@ -636,6 +774,16 @@
     });
 
     // Inspector actions
+    $('insp-btn-toggle').addEventListener('click', async () => {
+      const task = state.tasks.get(state.selectedId);
+      if (!task) return;
+      if ($('insp-btn-toggle').dataset.mode === 'pause') {
+        await window.icarus.pause(task.id);
+      } else {
+        await window.icarus.resume(task.id);
+      }
+    });
+
     $('insp-btn-close').addEventListener('click', () => {
       state.selectedId = null;
       renderDownloadList();

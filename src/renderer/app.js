@@ -25,7 +25,10 @@
     search: '',
     selectedId: null,
     deleteTargetId: null,
+    refreshTargetId: null,
+    refreshCapturedHeaders: null,
     lastProbe: null,
+    lastAddDisk: null,
     capturedHeaders: null,
     bridge: {
       listening: false,
@@ -439,6 +442,12 @@
       toggleBtn.classList.add('hidden');
     }
 
+    const refreshBtn = $('insp-btn-refresh');
+    const canRefresh = task.status === 'paused' || task.status === 'error' || task.status === 'queued';
+    refreshBtn.classList.toggle('hidden', !canRefresh);
+    refreshBtn.className = task.status === 'error' ? 'btn btn-sm btn-amber-outline' : 'btn btn-sm btn-ghost';
+    if (!canRefresh) refreshBtn.classList.add('hidden');
+
     $('insp-btn-open').classList.toggle('hidden', task.status !== 'completed');
     $('insp-savepath').textContent = task.savePath;
     $('insp-savepath').title = task.savePath;
@@ -576,23 +585,153 @@
     $(id).classList.add('hidden');
   }
 
-  function updateResetFolderVisibility() {
-    const current = ($('add-folder').value || '').trim();
+  function updateResetFolderVisibility(inputId = 'add-folder', btnId = 'btn-add-reset-folder') {
+    const current = ($(inputId).value || '').trim();
     const isDifferent = Boolean(current && state.settings.downloadDir && current !== state.settings.downloadDir);
-    $('btn-add-reset-folder').classList.toggle('hidden', !isDifferent);
+    $(btnId).classList.toggle('hidden', !isDifferent);
+  }
+
+  function renderDiskGuard(barEl, diskInfo, requiredBytes = 0) {
+    if (!diskInfo) {
+      barEl.classList.add('hidden');
+      return true;
+    }
+    barEl.classList.remove('hidden');
+    const effFree = diskInfo.effectiveFreeBytes ?? diskInfo.freeBytes;
+    const pendingNote =
+      diskInfo.pendingOnDriveBytes > 0
+        ? ` (${formatBytes(effFree)} tersedia setelah antrean aktif)`
+        : '';
+
+    if (requiredBytes > 0 && requiredBytes > effFree) {
+      barEl.className = 'disk-guard-bar danger';
+      barEl.textContent = `Ruang disk di ${diskInfo.root} tidak cukup! File butuh ${formatBytes(requiredBytes)}, tersisa ${formatBytes(effFree)}. Pilih drive lain.`;
+      return false;
+    }
+
+    if (requiredBytes > 0 && effFree - requiredBytes < 500 * 1024 * 1024) {
+      barEl.className = 'disk-guard-bar warn';
+      barEl.textContent = `Ruang disk di ${diskInfo.root} hampir penuh setelah unduhan ini (sisa ~${formatBytes(effFree - requiredBytes)}).`;
+      return true;
+    }
+
+    barEl.className = 'disk-guard-bar';
+    barEl.textContent = `Ruang tersedia di ${diskInfo.root}: ${formatBytes(diskInfo.freeBytes)}${pendingNote}`;
+    return true;
+  }
+
+  async function refreshAddDiskInfo() {
+    const dir = ($('add-folder').value || '').trim() || state.settings.downloadDir;
+    try {
+      const disk = await window.icarus.getDiskSpace(dir);
+      state.lastAddDisk = disk;
+      const required = state.lastProbe && state.lastProbe.totalSize > 0 ? state.lastProbe.totalSize : 0;
+      const enough = renderDiskGuard($('add-disk-info'), disk, required);
+      $('btn-submit-add').disabled = !enough;
+    } catch {
+      $('add-disk-info').classList.add('hidden');
+      $('btn-submit-add').disabled = false;
+    }
+  }
+
+  async function refreshBatchDiskInfo() {
+    const dir = ($('batch-folder').value || '').trim() || state.settings.downloadDir;
+    try {
+      const disk = await window.icarus.getDiskSpace(dir);
+      renderDiskGuard($('batch-disk-info'), disk, 0);
+    } catch {
+      $('batch-disk-info').classList.add('hidden');
+    }
+  }
+
+  function extractUrlsClient(rawText) {
+    if (!rawText) return [];
+    const matches = rawText.match(/https?:\/\/[^\s"'<>`]+/gi) || [];
+    const seen = new Set();
+    const list = [];
+    for (let raw of matches) {
+      raw = raw.replace(/[),.;\]]+$/, '');
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+        const norm = parsed.toString();
+        if (!seen.has(norm)) {
+          seen.add(norm);
+          list.push(norm);
+        }
+      } catch {}
+    }
+    return list;
+  }
+
+  function updateBatchUrlCount() {
+    const urls = extractUrlsClient($('batch-urls').value);
+    $('batch-url-count').textContent = `${urls.length} URL`;
+    const btn = $('btn-submit-batch');
+    btn.disabled = urls.length === 0;
+    btn.textContent = urls.length > 0 ? `Tambahkan ${urls.length} unduhan` : 'Tambahkan ke antrean';
+  }
+
+  async function openBatchModal() {
+    $('batch-urls').value = '';
+    $('batch-status').textContent =
+      'Teks bebas juga bisa ditempel—URL http/https otomatis diekstrak dan duplikat dibuang.';
+    $('batch-status').className = 'field-hint';
+    const usingRemembered = Boolean(state.settings.rememberSaveDir && state.settings.rememberedSaveDir);
+    $('batch-folder').value = usingRemembered ? state.settings.rememberedSaveDir : state.settings.downloadDir;
+    $('batch-remember-path').checked = usingRemembered;
+    updateResetFolderVisibility('batch-folder', 'btn-batch-reset-folder');
+    $('batch-connections').value = state.settings.defaultConnections;
+    $('batch-conn-val').textContent = state.settings.defaultConnections;
+    $('batch-limit').value = '0';
+    $('batch-start-now').checked = true;
+    updateBatchUrlCount();
+    openModal('modal-batch');
+    $('batch-urls').focus();
+    refreshBatchDiskInfo();
+  }
+
+  async function openRefreshModal(id) {
+    const task = state.tasks.get(id);
+    if (!task) return;
+    state.refreshTargetId = id;
+    state.refreshCapturedHeaders = null;
+    $('refresh-filename').textContent = task.fileName;
+    const progressMeta =
+      task.totalSize > 0
+        ? `Progres tersimpan: ${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalSize)} (${task.percent.toFixed(1)}%)`
+        : `Progres tersimpan: ${formatBytes(task.downloadedBytes)}`;
+    $('refresh-progress-meta').textContent = progressMeta;
+    $('refresh-status').textContent = '';
+    $('refresh-status').className = 'field-hint';
+    $('refresh-referer').value = '';
+    $('refresh-auth').value = '';
+    $('refresh-resume-now').checked = true;
+
+    let clipUrl = '';
+    try {
+      const candidate = await window.icarus.readClipboardUrl();
+      if (candidate && candidate !== task.url) clipUrl = candidate;
+    } catch {}
+    $('refresh-url').value = clipUrl;
+
+    openModal('modal-refresh');
+    $('refresh-url').focus();
   }
 
   async function openAddModal(prefillUrl = '', capturedMeta = null) {
     state.lastProbe = null;
+    state.lastAddDisk = null;
     state.capturedHeaders = capturedMeta && capturedMeta.customHeaders ? { ...capturedMeta.customHeaders } : null;
     $('probe-summary').classList.add('hidden');
     $('probe-status').textContent = '';
     $('probe-status').className = 'field-hint';
+    $('btn-submit-add').disabled = false;
     $('add-filename').value = (capturedMeta && capturedMeta.fileName) || '';
     const usingRemembered = Boolean(state.settings.rememberSaveDir && state.settings.rememberedSaveDir);
     $('add-folder').value = usingRemembered ? state.settings.rememberedSaveDir : state.settings.downloadDir;
     $('add-remember-path').checked = usingRemembered;
-    updateResetFolderVisibility();
+    updateResetFolderVisibility('add-folder', 'btn-add-reset-folder');
     $('add-connections').value = state.settings.defaultConnections;
     $('add-conn-val').textContent = state.settings.defaultConnections;
     $('add-limit').value = '0';
@@ -615,6 +754,7 @@
 
     openModal('modal-add');
     $('add-url').focus();
+    refreshAddDiskInfo();
     if (initialUrl) {
       runProbe(initialUrl);
     }
@@ -670,11 +810,13 @@
           : 'Link valid. Server hanya mendukung koneksi tunggal.';
         statusEl.className = 'field-hint ok';
       }
+      refreshAddDiskInfo();
     } catch (err) {
       state.lastProbe = null;
       $('probe-summary').classList.add('hidden');
       statusEl.textContent = err.message || 'Gagal memeriksa link';
       statusEl.className = 'field-hint error';
+      refreshAddDiskInfo();
     } finally {
       $('btn-probe-url').disabled = false;
     }
@@ -715,6 +857,7 @@
   function bindEvents() {
     // Titlebar buttons
     $('btn-add-url').addEventListener('click', () => openAddModal());
+    $('btn-batch-url').addEventListener('click', () => openBatchModal());
     $('btn-empty-add').addEventListener('click', () => openAddModal());
     $('btn-open-settings').addEventListener('click', openSettingsModal);
     $('status-folder-link').addEventListener('click', openSettingsModal);
@@ -797,6 +940,10 @@
       } else {
         await window.icarus.resume(task.id);
       }
+    });
+
+    $('insp-btn-refresh').addEventListener('click', () => {
+      if (state.selectedId) openRefreshModal(state.selectedId);
     });
 
     $('insp-btn-close').addEventListener('click', () => {
@@ -885,14 +1032,145 @@
       const folder = await window.icarus.chooseFolder($('add-folder').value);
       if (folder) {
         $('add-folder').value = folder;
-        updateResetFolderVisibility();
+        updateResetFolderVisibility('add-folder', 'btn-add-reset-folder');
+        refreshAddDiskInfo();
       }
     });
 
     $('btn-add-reset-folder').addEventListener('click', () => {
       $('add-folder').value = state.settings.downloadDir;
       $('add-remember-path').checked = false;
-      updateResetFolderVisibility();
+      updateResetFolderVisibility('add-folder', 'btn-add-reset-folder');
+      refreshAddDiskInfo();
+    });
+
+    // Batch Download form
+    $('batch-urls').addEventListener('input', updateBatchUrlCount);
+    $('batch-connections').addEventListener('input', (e) => {
+      $('batch-conn-val').textContent = e.target.value;
+    });
+
+    $('btn-batch-import-txt').addEventListener('click', async () => {
+      const res = await window.icarus.chooseTxtFile();
+      if (!res || !res.content) return;
+      const existing = $('batch-urls').value.trim();
+      $('batch-urls').value = existing ? `${existing}\n${res.content}` : res.content;
+      updateBatchUrlCount();
+      showToast('Daftar URL diimpor dari file teks', 'success');
+    });
+
+    $('btn-batch-clear').addEventListener('click', () => {
+      $('batch-urls').value = '';
+      updateBatchUrlCount();
+    });
+
+    $('btn-batch-browse').addEventListener('click', async () => {
+      const folder = await window.icarus.chooseFolder($('batch-folder').value);
+      if (folder) {
+        $('batch-folder').value = folder;
+        updateResetFolderVisibility('batch-folder', 'btn-batch-reset-folder');
+        refreshBatchDiskInfo();
+      }
+    });
+
+    $('btn-batch-reset-folder').addEventListener('click', () => {
+      $('batch-folder').value = state.settings.downloadDir;
+      $('batch-remember-path').checked = false;
+      updateResetFolderVisibility('batch-folder', 'btn-batch-reset-folder');
+      refreshBatchDiskInfo();
+    });
+
+    $('form-batch-download').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const urls = extractUrlsClient($('batch-urls').value);
+      if (urls.length === 0) return;
+
+      const submitBtn = $('btn-submit-batch');
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Menambahkan...';
+
+      try {
+        const chosenDir = $('batch-folder').value.trim() || state.settings.downloadDir;
+        const rememberPath = $('batch-remember-path').checked;
+        if (
+          rememberPath !== Boolean(state.settings.rememberSaveDir) ||
+          (rememberPath && chosenDir !== state.settings.rememberedSaveDir)
+        ) {
+          const updatedSettings = await window.icarus.updateSettings({
+            rememberSaveDir: rememberPath,
+            rememberedSaveDir: rememberPath ? chosenDir : '',
+          });
+          state.settings = updatedSettings;
+          renderStats();
+        }
+
+        const limitMb = Math.max(0, parseFloat($('batch-limit').value) || 0);
+        const result = await window.icarus.addBatchDownloads({
+          urls,
+          saveDir: chosenDir,
+          connections: parseInt($('batch-connections').value, 10) || state.settings.defaultConnections,
+          speedLimit: Math.round(limitMb * 1024 * 1024),
+          startImmediately: $('batch-start-now').checked,
+        });
+
+        if (result.added && result.added.length > 0) {
+          state.selectedId = result.added[0].id;
+        }
+        closeModal('modal-batch');
+        showToast(`${result.count} unduhan ditambahkan ke antrean`, 'success');
+      } catch (err) {
+        $('batch-status').textContent = err.message || 'Gagal menambahkan batch unduhan';
+        $('batch-status').className = 'field-hint error';
+      } finally {
+        updateBatchUrlCount();
+      }
+    });
+
+    // Refresh Link form
+    $('form-refresh-link').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const id = state.refreshTargetId;
+      const url = $('refresh-url').value.trim();
+      if (!id || !url) return;
+
+      const submitBtn = $('btn-submit-refresh');
+      const statusEl = $('refresh-status');
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Memeriksa link baru...';
+      statusEl.textContent = 'Memvalidasi kecocokan ukuran file dan dukungan resume...';
+      statusEl.className = 'field-hint';
+
+      try {
+        const customHeaders = state.refreshCapturedHeaders ? { ...state.refreshCapturedHeaders } : {};
+        const ref = $('refresh-referer').value.trim();
+        const auth = $('refresh-auth').value.trim();
+        if (ref) customHeaders.Referer = ref;
+        if (auth) {
+          if (auth.toLowerCase().startsWith('cookie:')) {
+            customHeaders.Cookie = auth.slice(7).trim();
+          } else {
+            customHeaders.Authorization = auth;
+          }
+        }
+
+        await window.icarus.updateDownloadAddress({
+          id,
+          url,
+          customHeaders: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
+          resumeImmediately: $('refresh-resume-now').checked,
+        });
+
+        state.refreshTargetId = null;
+        state.refreshCapturedHeaders = null;
+        closeModal('modal-refresh');
+        showToast('Link diperbarui! Melanjutkan dari progres tersimpan.', 'success');
+      } catch (err) {
+        statusEl.textContent = err.message || 'Gagal memperbarui link';
+        statusEl.className = 'field-hint error';
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Perbarui & Lanjutkan';
+      }
     });
 
     $('form-add-download').addEventListener('submit', async (e) => {
@@ -998,8 +1276,16 @@
 
       if (e.key === 'Escape') {
         closeModal('modal-add');
+        closeModal('modal-batch');
+        closeModal('modal-refresh');
         closeModal('modal-settings');
         closeModal('modal-delete');
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        openBatchModal();
         return;
       }
 
@@ -1082,6 +1368,21 @@
         renderAll();
         showToast(`Ditangkap dari Chrome: ${event.task.fileName}`, 'success');
       } else if (event.mode === 'prompt' && event.payload) {
+        // If Refresh Link modal is open, fill the fresh Chrome URL + cookies right into it!
+        const refreshOpen = !$('modal-refresh').classList.contains('hidden') && state.refreshTargetId;
+        if (refreshOpen) {
+          const hdrs = event.payload.customHeaders || {};
+          state.refreshCapturedHeaders = { ...hdrs };
+          $('refresh-url').value = event.payload.url || '';
+          $('refresh-referer').value = hdrs.Referer || '';
+          $('refresh-auth').value = hdrs.Cookie
+            ? `Cookie: ${hdrs.Cookie}`
+            : hdrs.Authorization || '';
+          $('refresh-status').textContent = 'Link & cookie baru dari Chrome sudah diisikan. Klik "Perbarui & Lanjutkan".';
+          $('refresh-status').className = 'field-hint ok';
+          showToast('Link baru dari Chrome diisikan ke dialog Perbarui Link', 'success');
+          return;
+        }
         openAddModal(event.payload.url, event.payload);
         showToast('Link unduhan ditangkap dari Chrome');
       }

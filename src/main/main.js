@@ -205,8 +205,20 @@ function registerIpcHandlers() {
     return manager.probe(url, headers || {});
   });
 
+  ipcMain.handle('dm:get-disk-space', async (_event, targetDir) => {
+    return manager.getDiskSpaceInfo(targetDir);
+  });
+
   ipcMain.handle('dm:add', async (_event, opts) => {
     return manager.addDownload(opts);
+  });
+
+  ipcMain.handle('dm:add-batch', async (_event, opts) => {
+    return manager.addBatchDownloads(opts);
+  });
+
+  ipcMain.handle('dm:update-address', async (_event, { id, url, customHeaders, resumeImmediately }) => {
+    return manager.updateDownloadAddress(id, { url, customHeaders, resumeImmediately });
   });
 
   ipcMain.handle('dm:pause', async (_event, id) => {
@@ -260,6 +272,21 @@ function registerIpcHandlers() {
     });
     if (result.canceled || result.filePaths.length === 0) return null;
     return result.filePaths[0];
+  });
+
+  ipcMain.handle('dm:choose-txt-file', async () => {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Impor Daftar URL dari File Teks',
+      filters: [
+        { name: 'Daftar URL (*.txt, *.lst)', extensions: ['txt', 'lst', 'urls'] },
+        { name: 'Semua File', extensions: ['*'] },
+      ],
+      properties: ['openFile'],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    const filePath = result.filePaths[0];
+    const content = fs.readFileSync(filePath, 'utf8');
+    return { filePath, content };
   });
 
   ipcMain.handle('dm:open-file', async (_event, filePath) => {

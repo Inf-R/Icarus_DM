@@ -29,6 +29,18 @@
           <span>Tambah URL</span>
         </button>
 
+        <button id="btn-batch-url" class="btn btn-secondary" title="Tambah banyak link sekaligus atau impor .txt (Ctrl+Shift+N)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="8" y1="6" x2="21" y2="6"></line>
+            <line x1="8" y1="12" x2="21" y2="12"></line>
+            <line x1="8" y1="18" x2="21" y2="18"></line>
+            <line x1="3" y1="6" x2="3.01" y2="6"></line>
+            <line x1="3" y1="12" x2="3.01" y2="12"></line>
+            <line x1="3" y1="18" x2="3.01" y2="18"></line>
+          </svg>
+          <span>Batch URL</span>
+        </button>
+
         <div class="toolbar-divider"></div>
 
         <button id="btn-resume-all" class="btn btn-ghost" title="Lanjutkan semua unduhan">
@@ -160,6 +172,7 @@
             </div>
             <div class="inspector-controls">
               <button id="insp-btn-toggle" class="btn btn-sm btn-secondary hidden">Jeda</button>
+              <button id="insp-btn-refresh" class="btn btn-sm btn-ghost hidden" title="Ganti link kedaluwarsa tanpa mengulang dari 0%">Ganti link</button>
               <button id="insp-btn-open" class="btn btn-sm btn-ghost hidden">Buka file</button>
               <button id="insp-btn-folder" class="btn btn-sm btn-ghost">Buka folder</button>
               <button id="insp-btn-copy-url" class="btn btn-sm btn-ghost">Salin URL</button>
@@ -294,6 +307,7 @@
             </label>
             <button type="button" id="btn-add-reset-folder" class="link-btn hidden">Gunakan folder default</button>
           </div>
+          <div id="add-disk-info" class="disk-guard-bar hidden"></div>
         </div>
 
         <div class="field-grid-2">
@@ -326,6 +340,117 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="modal-add">Batal</button>
           <button type="submit" id="btn-submit-add" class="btn btn-primary">Mulai unduh</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Batch Download -->
+  <div id="modal-batch" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-batch-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2 id="modal-batch-title">Batch Download (Banyak Link)</h2>
+        <button class="icon-btn modal-close" data-close="modal-batch" aria-label="Tutup">✕</button>
+      </div>
+      <form id="form-batch-download" class="modal-body">
+        <div class="field">
+          <div class="field-label-row">
+            <label for="batch-urls">Daftar direct link (satu URL per baris)</label>
+            <div class="field-inline-actions">
+              <span id="batch-url-count" class="count-pill">0 URL</span>
+              <button type="button" id="btn-batch-import-txt" class="btn btn-xs btn-secondary">Impor .txt</button>
+              <button type="button" id="btn-batch-clear" class="btn btn-xs btn-ghost">Kosongkan</button>
+            </div>
+          </div>
+          <textarea id="batch-urls" rows="6" placeholder="https://example.com/file.part01.rar&#10;https://example.com/file.part02.rar&#10;https://example.com/file.part03.rar" spellcheck="false"></textarea>
+          <div id="batch-status" class="field-hint">Teks bebas juga bisa ditempel—URL http/https otomatis diekstrak dan duplikat dibuang.</div>
+        </div>
+
+        <div class="field">
+          <label for="batch-folder">Simpan semua ke folder</label>
+          <div class="input-action-row">
+            <input id="batch-folder" type="text" readonly />
+            <button type="button" id="btn-batch-browse" class="btn btn-secondary">Pilih folder</button>
+          </div>
+          <div class="path-remember-row">
+            <label class="checkbox-label checkbox-sm">
+              <input id="batch-remember-path" type="checkbox" />
+              <span>Ingat path ini untuk unduhan berikutnya</span>
+            </label>
+            <button type="button" id="btn-batch-reset-folder" class="link-btn hidden">Gunakan folder default</button>
+          </div>
+          <div id="batch-disk-info" class="disk-guard-bar hidden"></div>
+        </div>
+
+        <div class="field-grid-2">
+          <div class="field">
+            <label for="batch-connections">Koneksi paralel per file: <strong id="batch-conn-val">8</strong></label>
+            <input id="batch-connections" type="range" min="1" max="16" value="8" />
+          </div>
+          <div class="field">
+            <label for="batch-limit">Batas kecepatan per file (MB/s, 0 = bebas)</label>
+            <input id="batch-limit" type="number" min="0" step="0.5" value="0" />
+          </div>
+        </div>
+
+        <label class="checkbox-label">
+          <input id="batch-start-now" type="checkbox" checked />
+          <span>Mulai unduh segera (sesuai batas antrean bersamaan)</span>
+        </label>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="modal-batch">Batal</button>
+          <button type="submit" id="btn-submit-batch" class="btn btn-primary" disabled>Tambahkan ke antrean</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Refresh Link Kedaluwarsa -->
+  <div id="modal-refresh" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-refresh-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2 id="modal-refresh-title">Perbarui link kedaluwarsa</h2>
+        <button class="icon-btn modal-close" data-close="modal-refresh" aria-label="Tutup">✕</button>
+      </div>
+      <form id="form-refresh-link" class="modal-body">
+        <div class="refresh-target-box">
+          <div class="refresh-target-name" id="refresh-filename">—</div>
+          <div class="refresh-target-meta" id="refresh-progress-meta">Progres tersimpan: —</div>
+        </div>
+
+        <div class="refresh-tip">
+          Tempel direct link baru di bawah, atau biarkan dialog ini terbuka lalu klik ulang tombol <strong>Download</strong> di Chrome—link &amp; cookie baru otomatis masuk ke sini agar unduhan lanjut dari byte terakhir.
+        </div>
+
+        <div class="field">
+          <label for="refresh-url">Direct link baru (HTTP / HTTPS)</label>
+          <input id="refresh-url" type="url" required placeholder="https://host-baru.example/file-yang-sama.rar?sig=..." autocomplete="off" />
+          <div id="refresh-status" class="field-hint"></div>
+        </div>
+
+        <details class="advanced-section">
+          <summary>Header kustom baru (opsional, Referer / Cookie)</summary>
+          <div class="field-grid-2 advanced-fields">
+            <div class="field">
+              <label for="refresh-referer">Referer</label>
+              <input id="refresh-referer" type="text" placeholder="Kosongkan untuk pakai header sebelumnya" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="refresh-auth">Cookie / Authorization</label>
+              <input id="refresh-auth" type="text" placeholder="Bearer ... atau Cookie: ..." autocomplete="off" />
+            </div>
+          </div>
+        </details>
+
+        <label class="checkbox-label">
+          <input id="refresh-resume-now" type="checkbox" checked />
+          <span>Langsung lanjutkan unduhan setelah link diperbarui</span>
+        </label>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="modal-refresh">Batal</button>
+          <button type="submit" id="btn-submit-refresh" class="btn btn-primary">Perbarui &amp; Lanjutkan</button>
         </div>
       </form>
     </div>

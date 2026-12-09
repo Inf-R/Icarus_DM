@@ -4,7 +4,14 @@ const EventEmitter = require('events');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
-const { DEFAULT_USER_AGENT, getHttpModule, probeUrl } = require('./utils');
+const {
+  DEFAULT_USER_AGENT,
+  getHttpModule,
+  probeUrl,
+  getUniqueFilePath,
+  getDiskSpace,
+  formatBytesHuman,
+} = require('./utils');
 
 const MIN_CHUNK_SIZE_FOR_MULTI = 512 * 1024; // 512 KB minimum per segment
 const MIN_SPLIT_REMAINING = 2 * 1024 * 1024; // 2 MB minimum remaining to dynamically split
@@ -79,7 +86,9 @@ class DownloadTask extends EventEmitter {
     this.acceptRanges = Boolean(data.acceptRanges);
     this.mimeType = data.mimeType || 'application/octet-stream';
     this.etag = data.etag || null;
+    this.isAutoName = Boolean(data.isAutoName);
     this.customHeaders = data.customHeaders || {};
+    this._getDiskSpace = typeof data.getDiskSpaceFn === 'function' ? data.getDiskSpaceFn : getDiskSpace;
     this.connections = Math.max(1, Math.min(16, Number(data.connections) || 8));
     this.speedLimit = Math.max(0, Number(data.speedLimit) || 0); // bytes/sec, 0 = unlimited
     this.status = data.status || 'queued'; // queued | probing | downloading | paused | completed | error | cancelled
@@ -127,6 +136,7 @@ class DownloadTask extends EventEmitter {
       acceptRanges: this.acceptRanges,
       mimeType: this.mimeType,
       etag: this.etag,
+      isAutoName: this.isAutoName,
       customHeaders: this.customHeaders,
       connections: this.connections,
       speedLimit: this.speedLimit,
@@ -197,7 +207,7 @@ class DownloadTask extends EventEmitter {
     const signal = this._abortController.signal;
 
     try {
-      // Probe if we haven't probed yet (e.g. direct add)
+      // Probe if we haven't probed yet (e.g. direct add or batch import)
       if (!this.totalSize && this.segments.length === 0) {
         this.status = 'probing';
         this.emit('stateChange', this.getSnapshot());
@@ -208,7 +218,21 @@ class DownloadTask extends EventEmitter {
         this.acceptRanges = info.acceptRanges;
         this.mimeType = info.mimeType;
         this.etag = info.etag;
+
+        // If added via batch with provisional URL filename, upgrade to server's Content-Disposition name
+        if (this.isAutoName && info.fileName && info.fileName !== this.fileName && !fs.existsSync(this.tempPath)) {
+          const dir = path.dirname(this.savePath);
+          const resolvedPath = await getUniqueFilePath(dir, info.fileName);
+          this.savePath = resolvedPath;
+          this.tempPath = `${resolvedPath}.icarus`;
+          this.fileName = path.basename(resolvedPath);
+        }
+        this.isAutoName = false;
       }
+
+      // Disk Space Guard before allocating or streaming file to disk
+      await this._checkDiskSpaceBeforeWrite();
+      if (signal.aborted) return;
 
       this.status = 'downloading';
       this._speedSamples = [];
@@ -276,6 +300,31 @@ class DownloadTask extends EventEmitter {
       }
     }
     this.emit('stateChange', this.getSnapshot());
+  }
+
+  async _checkDiskSpaceBeforeWrite() {
+    if (!this.totalSize || this.totalSize <= 0) return;
+    const dir = path.dirname(this.savePath);
+    let existingAllocated = 0;
+    if (fs.existsSync(this.tempPath)) {
+      try {
+        const st = await fsp.stat(this.tempPath);
+        existingAllocated = st.size || 0;
+      } catch {
+        existingAllocated = 0;
+      }
+    }
+    const additionalNeeded = Math.max(0, this.totalSize - existingAllocated);
+    if (additionalNeeded <= 0) return;
+
+    const disk = await this._getDiskSpace(dir);
+    if (!disk) return;
+
+    if (additionalNeeded > disk.freeBytes) {
+      throw new Error(
+        `Ruang disk di ${disk.root} tidak cukup (butuh ${formatBytesHuman(additionalNeeded)}, tersisa ${formatBytesHuman(disk.freeBytes)})`
+      );
+    }
   }
 
   async _runSegmentedDownload(signal) {

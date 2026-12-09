@@ -276,6 +276,70 @@ function computeSha256(filePath, onProgress) {
   });
 }
 
+/**
+ * Resolves free and total disk space for a target directory (walking up if it doesn't exist yet).
+ */
+async function getDiskSpace(targetDir) {
+  let probePath = path.resolve(targetDir || '.');
+  while (true) {
+    if (fs.existsSync(probePath)) break;
+    const parent = path.dirname(probePath);
+    if (!parent || parent === probePath) break;
+    probePath = parent;
+  }
+
+  try {
+    const stats = await fsp.statfs(probePath);
+    const blockSize = Number(stats.bsize) || 4096;
+    const freeBytes = Number(stats.bavail) * blockSize;
+    const totalBytes = Number(stats.blocks) * blockSize;
+    const root = path.parse(probePath).root || probePath;
+    return {
+      path: probePath,
+      root,
+      freeBytes: Number.isFinite(freeBytes) ? freeBytes : 0,
+      totalBytes: Number.isFinite(totalBytes) ? totalBytes : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function formatBytesHuman(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const val = bytes / Math.pow(1024, i);
+  return `${val >= 100 || i === 0 ? val.toFixed(0) : val.toFixed(2)} ${units[i]}`;
+}
+
+/**
+ * Extracts and deduplicates valid http(s) URLs from raw multi-line text.
+ */
+function extractUrlsFromText(rawText) {
+  if (!rawText || typeof rawText !== 'string') return [];
+  const matches = rawText.match(/https?:\/\/[^\s"'<>`]+/gi) || [];
+  const seen = new Set();
+  const result = [];
+  for (let raw of matches) {
+    // Strip common trailing punctuation from pasted prose/markdown lists
+    raw = raw.replace(/[),.;\]]+$/, '');
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      const normalized = parsed.toString();
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        result.push(normalized);
+      }
+    } catch {
+      // ignore invalid URLs
+    }
+  }
+  return result;
+}
+
 module.exports = {
   DEFAULT_USER_AGENT,
   getHttpModule,
@@ -285,4 +349,7 @@ module.exports = {
   probeUrl,
   getUniqueFilePath,
   computeSha256,
+  getDiskSpace,
+  formatBytesHuman,
+  extractUrlsFromText,
 };

@@ -10,7 +10,11 @@ Aplikasi desktop *download manager* modern yang dirancang khusus untuk mengunduh
 - **Visualisasi Segmen Real-Time:** Menampilkan peta segmen paralel dan progres masing-masing koneksi di panel inspektor bawah.
 - **Pembatas Kecepatan (Per-file & Global):** Token-bucket rate limiter untuk membatasi konsumsi bandwidth.
 - **Verifikasi Integritas SHA-256:** Menghitung dan mencocokkan hash SHA-256 secara streaming (aman untuk file multi-GB).
-- **Pintasan Cepat:** `Ctrl+N` untuk tambah URL, `Ctrl+V` untuk langsung menangkap link dari clipboard, `Space` untuk jeda/lanjutkan.
+- **Batch Download (Multi-URL & Impor `.txt`):** Tempel puluhan link sekaligus (atau impor file teks), otomatis mengekstrak & menghapus duplikat URL lalu memasukkannya ke antrean.
+- **Refresh Link Kedaluwarsa (*Update Download Address*):** Ganti URL & cookie yang *expired* tanpa mengulang dari 0% (dilengkapi validasi kecocokan ukuran file dan tangkapan otomatis dari Chrome).
+- **Disk Space Guard:** Memantau kapasitas drive tujuan secara *live* dan mencegah alokasi file bila ruang disk tidak mencukupi.
+- **Ingat Path Ini & System Tray:** Mengingat folder khusus untuk unduhan *multi-part* dan tetap berjalan di System Tray saat jendela ditutup.
+- **Pintasan Cepat:** `Ctrl+N` untuk tambah URL, `Ctrl+Shift+N` untuk Batch URL, `Ctrl+V` untuk langsung menangkap link dari clipboard, `Space` untuk jeda/lanjutkan.
 
 ## Menjalankan Aplikasi
 ```powershell

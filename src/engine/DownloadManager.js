@@ -7,7 +7,16 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { DownloadTask } = require('./DownloadTask');
-const { probeUrl, getUniqueFilePath, sanitizeFilename, computeSha256 } = require('./utils');
+const {
+  probeUrl,
+  getUniqueFilePath,
+  sanitizeFilename,
+  extractFilenameFromUrl,
+  computeSha256,
+  getDiskSpace,
+  formatBytesHuman,
+  extractUrlsFromText,
+} = require('./utils');
 
 class DownloadManager extends EventEmitter {
   constructor(options = {}) {
@@ -15,6 +24,7 @@ class DownloadManager extends EventEmitter {
     this.dataDir = options.dataDir || path.join(os.homedir(), '.icarus-dm');
     this.stateFile = path.join(this.dataDir, 'downloads.json');
     this.settingsFile = path.join(this.dataDir, 'settings.json');
+    this._getDiskSpace = typeof options.getDiskSpaceFn === 'function' ? options.getDiskSpaceFn : getDiskSpace;
 
     this.settings = {
       downloadDir: options.downloadDir || path.join(os.homedir(), 'Downloads', 'Icarus DM'),
@@ -61,7 +71,7 @@ class DownloadManager extends EventEmitter {
             if (item.status === 'downloading' || item.status === 'probing') {
               item.status = 'paused';
             }
-            const task = new DownloadTask(item);
+            const task = new DownloadTask({ ...item, getDiskSpaceFn: this._getDiskSpace });
             this._attachTaskListeners(task);
             this.tasks.set(task.id, task);
           }
@@ -100,6 +110,44 @@ class DownloadManager extends EventEmitter {
     return probeUrl(url, customHeaders);
   }
 
+  async getDiskSpaceInfo(targetDir) {
+    const dir = targetDir || this.getEffectiveDownloadDir();
+    const disk = await this._getDiskSpace(dir);
+    if (!disk) return null;
+
+    // Estimate unallocated bytes still required by active/queued tasks on the same drive root
+    const targetRoot = (disk.root || '').toLowerCase();
+    let pendingOnDriveBytes = 0;
+    for (const task of this.tasks.values()) {
+      if (task.status !== 'downloading' && task.status !== 'probing' && task.status !== 'queued') continue;
+      if (!task.totalSize || task.totalSize <= 0) continue;
+      const taskRoot = (path.parse(path.resolve(task.savePath)).root || '').toLowerCase();
+      if (taskRoot !== targetRoot) continue;
+
+      let allocated = 0;
+      if (task.tempPath && fs.existsSync(task.tempPath)) {
+        try {
+          allocated = fs.statSync(task.tempPath).size || 0;
+        } catch {
+          allocated = 0;
+        }
+      }
+      pendingOnDriveBytes += Math.max(0, task.totalSize - allocated);
+    }
+
+    return {
+      ...disk,
+      pendingOnDriveBytes,
+      effectiveFreeBytes: Math.max(0, disk.freeBytes - pendingOnDriveBytes),
+    };
+  }
+
+  getEffectiveDownloadDir() {
+    return this.settings.rememberSaveDir && this.settings.rememberedSaveDir
+      ? this.settings.rememberedSaveDir
+      : this.settings.downloadDir;
+  }
+
   async addDownload(opts) {
     const url = (opts.url || '').trim();
     if (!url) throw new Error('URL tidak boleh kosong');
@@ -109,15 +157,24 @@ class DownloadManager extends EventEmitter {
       probeInfo = await probeUrl(url, opts.customHeaders || {});
     }
 
-    const activeDefaultDir =
-      this.settings.rememberSaveDir && this.settings.rememberedSaveDir
-        ? this.settings.rememberedSaveDir
-        : this.settings.downloadDir;
+    const activeDefaultDir = this.getEffectiveDownloadDir();
     const saveDir = opts.saveDir || activeDefaultDir;
-    const rawFileName = opts.fileName || (probeInfo && probeInfo.fileName) || 'download.bin';
+    const rawFileName = opts.fileName || (probeInfo && probeInfo.fileName) || extractFilenameFromUrl(url);
     const safeName = sanitizeFilename(rawFileName);
     const uniqueSavePath = await getUniqueFilePath(saveDir, safeName);
     const finalFileName = path.basename(uniqueSavePath);
+
+    const totalSize = opts.totalSize !== undefined ? opts.totalSize : (probeInfo && probeInfo.totalSize) || 0;
+
+    // Pre-check disk space when size is already known
+    if (totalSize > 0 && !opts.skipDiskCheck) {
+      const disk = await this._getDiskSpace(saveDir);
+      if (disk && totalSize > disk.freeBytes) {
+        throw new Error(
+          `Ruang disk di ${disk.root} tidak cukup (butuh ${formatBytesHuman(totalSize)}, tersisa ${formatBytesHuman(disk.freeBytes)})`
+        );
+      }
+    }
 
     const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
@@ -128,14 +185,16 @@ class DownloadManager extends EventEmitter {
       fileName: finalFileName,
       savePath: uniqueSavePath,
       tempPath: `${uniqueSavePath}.icarus`,
-      totalSize: opts.totalSize !== undefined ? opts.totalSize : (probeInfo && probeInfo.totalSize) || 0,
+      totalSize,
       acceptRanges: opts.acceptRanges !== undefined ? opts.acceptRanges : Boolean(probeInfo && probeInfo.acceptRanges),
       mimeType: opts.mimeType || (probeInfo && probeInfo.mimeType) || 'application/octet-stream',
       etag: opts.etag || (probeInfo && probeInfo.etag) || null,
+      isAutoName: Boolean(opts.isAutoName),
       customHeaders: opts.customHeaders || {},
       connections: Math.max(1, Math.min(16, Number(opts.connections) || this.settings.defaultConnections)),
       speedLimit: Math.max(0, Number(opts.speedLimit) || 0),
       status: opts.startImmediately === false ? 'paused' : 'queued',
+      getDiskSpaceFn: this._getDiskSpace,
     });
 
     this._attachTaskListeners(task);
@@ -148,6 +207,131 @@ class DownloadManager extends EventEmitter {
       this._processQueue();
     }
 
+    return task.getSnapshot();
+  }
+
+  /**
+   * Adds multiple direct URLs in one batch without blocking on sequential probing.
+   */
+  async addBatchDownloads(opts) {
+    const urls = Array.isArray(opts.urls) ? extractUrlsFromText(opts.urls.join('\n')) : extractUrlsFromText(opts.rawText || '');
+    if (urls.length === 0) {
+      throw new Error('Tidak ditemukan URL http:// atau https:// yang valid');
+    }
+
+    const saveDir = opts.saveDir || this.getEffectiveDownloadDir();
+    await fsp.mkdir(saveDir, { recursive: true });
+
+    const connections = Math.max(1, Math.min(16, Number(opts.connections) || this.settings.defaultConnections));
+    const speedLimit = Math.max(0, Number(opts.speedLimit) || 0);
+    const startImmediately = opts.startImmediately !== false;
+    const customHeaders = opts.customHeaders || {};
+
+    const reservedPaths = new Set();
+    const added = [];
+
+    for (const url of urls) {
+      const provisionalName = sanitizeFilename(extractFilenameFromUrl(url));
+      const ext = path.extname(provisionalName);
+      const base = path.basename(provisionalName, ext);
+
+      let uniqueSavePath = await getUniqueFilePath(saveDir, provisionalName);
+      let idx = 1;
+      while (reservedPaths.has(uniqueSavePath.toLowerCase())) {
+        uniqueSavePath = await getUniqueFilePath(saveDir, `${base} (${idx})${ext}`);
+        idx += 1;
+      }
+      reservedPaths.add(uniqueSavePath.toLowerCase());
+
+      const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const task = new DownloadTask({
+        id,
+        url,
+        finalUrl: url,
+        fileName: path.basename(uniqueSavePath),
+        savePath: uniqueSavePath,
+        tempPath: `${uniqueSavePath}.icarus`,
+        totalSize: 0,
+        acceptRanges: false,
+        isAutoName: true,
+        customHeaders: { ...customHeaders },
+        connections,
+        speedLimit,
+        status: startImmediately ? 'queued' : 'paused',
+        getDiskSpaceFn: this._getDiskSpace,
+      });
+
+      this._attachTaskListeners(task);
+      this.tasks.set(task.id, task);
+      const snap = task.getSnapshot();
+      added.push(snap);
+      this.emit('taskAdded', snap);
+    }
+
+    await this._saveStateNow();
+    this.emit('statsUpdate', this.getGlobalStats());
+
+    if (startImmediately) {
+      this._processQueue();
+    }
+
+    return { added, count: added.length };
+  }
+
+  /**
+   * Refreshes an expired URL for an existing download and resumes from saved segment progress.
+   */
+  async updateDownloadAddress(id, { url, customHeaders, resumeImmediately = true } = {}) {
+    const task = this.tasks.get(id);
+    if (!task) throw new Error('Unduhan tidak ditemukan');
+    if (task.status === 'completed') throw new Error('Unduhan sudah selesai');
+
+    const newUrl = (url || '').trim();
+    if (!/^https?:\/\/\S+/i.test(newUrl)) {
+      throw new Error('Link baru harus diawali http:// atau https://');
+    }
+
+    if (task.status === 'downloading' || task.status === 'probing' || task.status === 'queued') {
+      await task.pause();
+    }
+
+    const mergedHeaders =
+      customHeaders && Object.keys(customHeaders).length > 0 ? { ...customHeaders } : { ...task.customHeaders };
+
+    const info = await probeUrl(newUrl, mergedHeaders);
+
+    // Protect existing partial bytes from corruption if user pasted a link to a different file
+    if (task.totalSize > 0 && info.totalSize > 0 && info.totalSize !== task.totalSize) {
+      throw new Error(
+        `Ukuran file link baru (${formatBytesHuman(info.totalSize)}) tidak sama dengan file sebelumnya (${formatBytesHuman(task.totalSize)}). Pastikan link mengarah ke file yang sama.`
+      );
+    }
+
+    const hasPartialProgress = task.downloadedBytes > 0 && task.segments.length > 0;
+    if (hasPartialProgress && !info.acceptRanges) {
+      throw new Error(
+        'Link baru tidak mendukung HTTP Range (Resume), sehingga tidak dapat melanjutkan progres yang sudah tersimpan.'
+      );
+    }
+
+    task.url = newUrl;
+    task.finalUrl = info.finalUrl;
+    task.etag = info.etag || task.etag;
+    task.customHeaders = mergedHeaders;
+    task.error = null;
+
+    if (!task.totalSize && info.totalSize > 0) {
+      task.totalSize = info.totalSize;
+      task.acceptRanges = info.acceptRanges;
+      task.mimeType = info.mimeType || task.mimeType;
+    }
+
+    await this._saveStateNow();
+    this.emit('taskUpdate', task.getSnapshot());
+
+    if (resumeImmediately) {
+      return this.resume(id);
+    }
     return task.getSnapshot();
   }
 

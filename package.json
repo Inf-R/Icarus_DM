@@ -1,6 +1,6 @@
 {
   "name": "icarus-dm",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Icarus DM — High-speed multi-connection desktop download manager for large files and direct links",
   "author": "Icarus DM",
   "main": "src/main/main.js",
@@ -8,6 +8,8 @@
     "start": "electron .",
     "test:engine": "node tests/engine.test.js",
     "test:bridge": "node tests/bridge.test.js",
+    "test:features": "node tests/features.test.js",
+    "test": "npm run test:engine && npm run test:bridge && npm run test:features",
     "gen:icons": "node scripts/generate-icons.js",
     "build:win": "electron-builder --win"
   },

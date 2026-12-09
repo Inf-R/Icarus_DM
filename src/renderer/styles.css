@@ -1190,6 +1190,122 @@ kbd {
   color: var(--accent-amber);
 }
 
+/* Disk Space Guard */
+.disk-guard-bar {
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.disk-guard-bar.warn {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--accent-amber-hover);
+}
+
+.disk-guard-bar.danger {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fca5a5;
+  font-weight: 500;
+}
+
+/* Batch Download & Refresh Link */
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.field-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.count-pill {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: var(--accent-amber-dim);
+  color: var(--accent-amber-hover);
+}
+
+.field textarea {
+  width: 100%;
+  padding: 9px 10px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  resize: vertical;
+  min-height: 112px;
+}
+
+.field textarea:focus-visible {
+  outline: 2px solid var(--accent-amber);
+  outline-offset: 1px;
+}
+
+.refresh-target-box {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.refresh-target-name {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.refresh-target-meta {
+  font-size: 12px;
+  color: var(--stream-cyan);
+  font-variant-numeric: tabular-nums;
+}
+
+.refresh-tip {
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  line-height: 1.45;
+}
+
+.btn-amber-outline {
+  border-color: rgba(245, 158, 11, 0.6);
+  color: var(--accent-amber-hover);
+  background: var(--accent-amber-dim);
+}
+
+.btn-amber-outline:hover {
+  background: rgba(245, 158, 11, 0.22);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .advanced-section {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);

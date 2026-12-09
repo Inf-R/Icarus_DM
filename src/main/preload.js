@@ -5,7 +5,10 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('icarus', {
   getState: () => ipcRenderer.invoke('dm:get-state'),
   probeUrl: (url, headers) => ipcRenderer.invoke('dm:probe', { url, headers }),
+  getDiskSpace: (targetDir) => ipcRenderer.invoke('dm:get-disk-space', targetDir),
   addDownload: (opts) => ipcRenderer.invoke('dm:add', opts),
+  addBatchDownloads: (opts) => ipcRenderer.invoke('dm:add-batch', opts),
+  updateDownloadAddress: (opts) => ipcRenderer.invoke('dm:update-address', opts),
   pause: (id) => ipcRenderer.invoke('dm:pause', id),
   resume: (id) => ipcRenderer.invoke('dm:resume', id),
   pauseAll: () => ipcRenderer.invoke('dm:pause-all'),
@@ -16,6 +19,7 @@ contextBridge.exposeInMainWorld('icarus', {
   verifySha256: (id) => ipcRenderer.invoke('dm:verify-sha256', id),
   updateSettings: (partial) => ipcRenderer.invoke('dm:update-settings', partial),
   chooseFolder: (defaultPath) => ipcRenderer.invoke('dm:choose-folder', defaultPath),
+  chooseTxtFile: () => ipcRenderer.invoke('dm:choose-txt-file'),
   openFile: (filePath) => ipcRenderer.invoke('dm:open-file', filePath),
   showInFolder: (filePath) => ipcRenderer.invoke('dm:show-in-folder', filePath),
   openExtensionFolder: () => ipcRenderer.invoke('dm:open-extension-folder'),

@@ -241,10 +241,77 @@ async function runTests() {
     assert.strictEqual(fs.existsSync(`${failedSnap.savePath}.icarus`), false, 'Should not allocate .icarus file when disk is full');
 
     await tightManager.shutdown();
-    await manager.shutdown();
-    console.log('      PASS (real statfs verified & low-disk downloads blocked safely before allocation)');
 
-    console.log('\nAll 3 v1.3.0 Rescue Feature integration tests PASSED!');
+    // 4. Auto-Category Folder Routing (IDM-style) + Override Precedence
+    console.log('[4/4] Testing Auto-Category Folder Routing (IDM-style) & precedence...');
+    const catManager = new DownloadManager({
+      dataDir: path.join(tmpRoot, 'data-cat'),
+      downloadDir: path.join(tmpRoot, 'downloads-cat'),
+    });
+    await catManager.init();
+    const catBase = path.join(tmpRoot, 'downloads-cat');
+
+    const cRar = await catManager.addDownload({
+      url: `${baseUrl}/fresh-v2`,
+      fileName: 'movie-pack.rar',
+      customHeaders: { Cookie: 'fresh_token=ok' },
+      startImmediately: false,
+    });
+    assert.strictEqual(path.dirname(cRar.savePath), path.join(catBase, 'Arsip'));
+
+    const cIso = await catManager.addDownload({
+      url: `${baseUrl}/fresh-v2`,
+      fileName: 'ubuntu-24.04.iso',
+      customHeaders: { Cookie: 'fresh_token=ok' },
+      startImmediately: false,
+    });
+    assert.strictEqual(path.dirname(cIso.savePath), path.join(catBase, 'Program'));
+
+    const cUnknown = await catManager.addDownload({
+      url: `${baseUrl}/fresh-v2`,
+      fileName: 'mystery.xyz',
+      customHeaders: { Cookie: 'fresh_token=ok' },
+      startImmediately: false,
+    });
+    assert.strictEqual(path.dirname(cUnknown.savePath), catBase);
+
+    // Batch opaque URL -> Content-Disposition reveals .rar -> routes into Arsip subfolder automatically!
+    const catBatch = await catManager.addBatchDownloads({
+      urls: [`${baseUrl}/opaque/item1`],
+      saveDir: catBase,
+      useAutoCategory: true,
+      startImmediately: true,
+    });
+    const catBatchDone = await waitForStatus(catManager, catBatch.added[0].id, 'completed');
+    assert.strictEqual(path.dirname(catBatchDone.savePath), path.join(catBase, 'Arsip'));
+    assert.strictEqual(catBatchDone.fileName, 'archive.part01.rar');
+
+    // "Ingat path ini" must override auto-categorization cleanly
+    const rememberedDir = path.join(tmpRoot, 'my-game-parts');
+    await catManager.updateSettings({ rememberSaveDir: true, rememberedSaveDir: rememberedDir });
+    const cRem = await catManager.addDownload({
+      url: `${baseUrl}/fresh-v2`,
+      fileName: 'game.part05.rar',
+      customHeaders: { Cookie: 'fresh_token=ok' },
+      startImmediately: false,
+    });
+    assert.strictEqual(path.dirname(cRem.savePath), rememberedDir);
+
+    // Disabling autoCategorize puts .rar directly in default downloadDir
+    await catManager.updateSettings({ rememberSaveDir: false, rememberedSaveDir: '', autoCategorize: false });
+    const cOff = await catManager.addDownload({
+      url: `${baseUrl}/fresh-v2`,
+      fileName: 'plain.rar',
+      customHeaders: { Cookie: 'fresh_token=ok' },
+      startImmediately: false,
+    });
+    assert.strictEqual(path.dirname(cOff.savePath), catBase);
+
+    await catManager.shutdown();
+    await manager.shutdown();
+    console.log('      PASS (category routing, batch Content-Disposition routing, remember-path override, and toggle OFF verified)');
+
+    console.log('\nAll 4 Feature integration tests PASSED!');
   } finally {
     server.close();
     await fsp.rm(tmpRoot, { recursive: true, force: true });

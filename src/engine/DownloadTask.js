@@ -11,6 +11,7 @@ const {
   getUniqueFilePath,
   getDiskSpace,
   formatBytesHuman,
+  resolveCategoryForFile,
 } = require('./utils');
 
 const MIN_CHUNK_SIZE_FOR_MULTI = 512 * 1024; // 512 KB minimum per segment
@@ -87,8 +88,11 @@ class DownloadTask extends EventEmitter {
     this.mimeType = data.mimeType || 'application/octet-stream';
     this.etag = data.etag || null;
     this.isAutoName = Boolean(data.isAutoName);
+    this.autoCategorizeBaseDir = data.autoCategorizeBaseDir || null;
+    this.categoryName = data.categoryName || null;
     this.customHeaders = data.customHeaders || {};
     this._getDiskSpace = typeof data.getDiskSpaceFn === 'function' ? data.getDiskSpaceFn : getDiskSpace;
+    this._getCategories = typeof data.getCategoriesFn === 'function' ? data.getCategoriesFn : null;
     this.connections = Math.max(1, Math.min(16, Number(data.connections) || 8));
     this.speedLimit = Math.max(0, Number(data.speedLimit) || 0); // bytes/sec, 0 = unlimited
     this.status = data.status || 'queued'; // queued | probing | downloading | paused | completed | error | cancelled
@@ -137,6 +141,8 @@ class DownloadTask extends EventEmitter {
       mimeType: this.mimeType,
       etag: this.etag,
       isAutoName: this.isAutoName,
+      autoCategorizeBaseDir: this.autoCategorizeBaseDir,
+      categoryName: this.categoryName,
       customHeaders: this.customHeaders,
       connections: this.connections,
       speedLimit: this.speedLimit,
@@ -176,6 +182,7 @@ class DownloadTask extends EventEmitter {
       eta,
       acceptRanges: this.acceptRanges,
       mimeType: this.mimeType,
+      categoryName: this.categoryName,
       connections: this.connections,
       activeConnections: this.status === 'downloading' ? this._activeWorkers : 0,
       speedLimit: this.speedLimit,
@@ -219,15 +226,30 @@ class DownloadTask extends EventEmitter {
         this.mimeType = info.mimeType;
         this.etag = info.etag;
 
-        // If added via batch with provisional URL filename, upgrade to server's Content-Disposition name
-        if (this.isAutoName && info.fileName && info.fileName !== this.fileName && !fs.existsSync(this.tempPath)) {
-          const dir = path.dirname(this.savePath);
-          const resolvedPath = await getUniqueFilePath(dir, info.fileName);
-          this.savePath = resolvedPath;
-          this.tempPath = `${resolvedPath}.icarus`;
-          this.fileName = path.basename(resolvedPath);
+        // If added via batch with provisional URL filename, upgrade to server's Content-Disposition name & category folder
+        if (this.isAutoName && info.fileName && !fs.existsSync(this.tempPath)) {
+          let targetDir = path.dirname(this.savePath);
+          if (this.autoCategorizeBaseDir) {
+            const cats = this._getCategories ? this._getCategories() : undefined;
+            const matchedCat = resolveCategoryForFile(info.fileName, cats);
+            if (matchedCat && matchedCat.folder) {
+              targetDir = path.join(this.autoCategorizeBaseDir, matchedCat.folder);
+              this.categoryName = matchedCat.name;
+            } else {
+              targetDir = this.autoCategorizeBaseDir;
+              this.categoryName = null;
+            }
+          }
+
+          if (info.fileName !== this.fileName || targetDir !== path.dirname(this.savePath)) {
+            const resolvedPath = await getUniqueFilePath(targetDir, info.fileName);
+            this.savePath = resolvedPath;
+            this.tempPath = `${resolvedPath}.icarus`;
+            this.fileName = path.basename(resolvedPath);
+          }
         }
         this.isAutoName = false;
+        this.autoCategorizeBaseDir = null;
       }
 
       // Disk Space Guard before allocating or streaming file to disk

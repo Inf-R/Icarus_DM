@@ -233,7 +233,11 @@ async function runTests() {
       connections: 2,
       startImmediately: false,
     });
-    assert.strictEqual(path.dirname(t6.savePath), downloadDir, 'Should revert to default downloadDir when unchecked');
+    assert.strictEqual(
+      path.dirname(t6.savePath),
+      path.join(downloadDir, 'Arsip'),
+      'Should revert to default downloadDir (+ auto category Arsip) when unchecked'
+    );
     console.log('      PASS (remembered path saved and reverted cleanly)');
 
     await manager2.shutdown();

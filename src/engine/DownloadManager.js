@@ -16,6 +16,8 @@ const {
   getDiskSpace,
   formatBytesHuman,
   extractUrlsFromText,
+  cloneDefaultCategories,
+  resolveCategoryForFile,
 } = require('./utils');
 
 class DownloadManager extends EventEmitter {
@@ -30,6 +32,8 @@ class DownloadManager extends EventEmitter {
       downloadDir: options.downloadDir || path.join(os.homedir(), 'Downloads', 'Icarus DM'),
       rememberSaveDir: false,
       rememberedSaveDir: '',
+      autoCategorize: true,
+      categories: cloneDefaultCategories(),
       defaultConnections: 8,
       maxConcurrentDownloads: 3,
       globalSpeedLimit: 0, // bytes/sec, 0 = unlimited
@@ -71,7 +75,11 @@ class DownloadManager extends EventEmitter {
             if (item.status === 'downloading' || item.status === 'probing') {
               item.status = 'paused';
             }
-            const task = new DownloadTask({ ...item, getDiskSpaceFn: this._getDiskSpace });
+            const task = new DownloadTask({
+              ...item,
+              getDiskSpaceFn: this._getDiskSpace,
+              getCategoriesFn: () => this.settings.categories,
+            });
             this._attachTaskListeners(task);
             this.tasks.set(task.id, task);
           }
@@ -148,6 +156,31 @@ class DownloadManager extends EventEmitter {
       : this.settings.downloadDir;
   }
 
+  resolveSaveDirectory(fileName, explicitDir = null, allowAutoCategory = true) {
+    // 1. Explicit directory chosen by user always wins
+    if (explicitDir) {
+      const cat = resolveCategoryForFile(fileName, this.settings.categories);
+      return { saveDir: explicitDir, categoryName: cat ? cat.name : null, categorized: false };
+    }
+    // 2. "Ingat path ini" overrides auto-categorization so multi-part files stay together
+    if (this.settings.rememberSaveDir && this.settings.rememberedSaveDir) {
+      return { saveDir: this.settings.rememberedSaveDir, categoryName: null, categorized: false };
+    }
+    // 3. Auto-category subfolder under default downloadDir (IDM-style)
+    if (allowAutoCategory && this.settings.autoCategorize !== false) {
+      const cat = resolveCategoryForFile(fileName, this.settings.categories);
+      if (cat && cat.folder) {
+        const safeFolder = sanitizeFilename(cat.folder);
+        return {
+          saveDir: path.join(this.settings.downloadDir, safeFolder),
+          categoryName: cat.name,
+          categorized: true,
+        };
+      }
+    }
+    return { saveDir: this.settings.downloadDir, categoryName: null, categorized: false };
+  }
+
   async addDownload(opts) {
     const url = (opts.url || '').trim();
     if (!url) throw new Error('URL tidak boleh kosong');
@@ -157,10 +190,10 @@ class DownloadManager extends EventEmitter {
       probeInfo = await probeUrl(url, opts.customHeaders || {});
     }
 
-    const activeDefaultDir = this.getEffectiveDownloadDir();
-    const saveDir = opts.saveDir || activeDefaultDir;
     const rawFileName = opts.fileName || (probeInfo && probeInfo.fileName) || extractFilenameFromUrl(url);
     const safeName = sanitizeFilename(rawFileName);
+    const resolvedDir = this.resolveSaveDirectory(safeName, opts.saveDir || null, opts.autoCategorize !== false);
+    const saveDir = resolvedDir.saveDir;
     const uniqueSavePath = await getUniqueFilePath(saveDir, safeName);
     const finalFileName = path.basename(uniqueSavePath);
 
@@ -190,11 +223,13 @@ class DownloadManager extends EventEmitter {
       mimeType: opts.mimeType || (probeInfo && probeInfo.mimeType) || 'application/octet-stream',
       etag: opts.etag || (probeInfo && probeInfo.etag) || null,
       isAutoName: Boolean(opts.isAutoName),
+      categoryName: resolvedDir.categoryName,
       customHeaders: opts.customHeaders || {},
       connections: Math.max(1, Math.min(16, Number(opts.connections) || this.settings.defaultConnections)),
       speedLimit: Math.max(0, Number(opts.speedLimit) || 0),
       status: opts.startImmediately === false ? 'paused' : 'queued',
       getDiskSpaceFn: this._getDiskSpace,
+      getCategoriesFn: () => this.settings.categories,
     });
 
     this._attachTaskListeners(task);
@@ -219,8 +254,12 @@ class DownloadManager extends EventEmitter {
       throw new Error('Tidak ditemukan URL http:// atau https:// yang valid');
     }
 
-    const saveDir = opts.saveDir || this.getEffectiveDownloadDir();
-    await fsp.mkdir(saveDir, { recursive: true });
+    const baseDir = opts.saveDir || this.getEffectiveDownloadDir();
+    const useAutoCategory =
+      opts.useAutoCategory !== undefined
+        ? Boolean(opts.useAutoCategory)
+        : Boolean(!opts.saveDir && !this.settings.rememberSaveDir && this.settings.autoCategorize !== false);
+    await fsp.mkdir(baseDir, { recursive: true });
 
     const connections = Math.max(1, Math.min(16, Number(opts.connections) || this.settings.defaultConnections));
     const speedLimit = Math.max(0, Number(opts.speedLimit) || 0);
@@ -235,10 +274,20 @@ class DownloadManager extends EventEmitter {
       const ext = path.extname(provisionalName);
       const base = path.basename(provisionalName, ext);
 
-      let uniqueSavePath = await getUniqueFilePath(saveDir, provisionalName);
+      let itemDir = baseDir;
+      let categoryName = null;
+      if (useAutoCategory) {
+        const matched = resolveCategoryForFile(provisionalName, this.settings.categories);
+        if (matched && matched.folder) {
+          itemDir = path.join(baseDir, sanitizeFilename(matched.folder));
+          categoryName = matched.name;
+        }
+      }
+
+      let uniqueSavePath = await getUniqueFilePath(itemDir, provisionalName);
       let idx = 1;
       while (reservedPaths.has(uniqueSavePath.toLowerCase())) {
-        uniqueSavePath = await getUniqueFilePath(saveDir, `${base} (${idx})${ext}`);
+        uniqueSavePath = await getUniqueFilePath(itemDir, `${base} (${idx})${ext}`);
         idx += 1;
       }
       reservedPaths.add(uniqueSavePath.toLowerCase());
@@ -254,11 +303,14 @@ class DownloadManager extends EventEmitter {
         totalSize: 0,
         acceptRanges: false,
         isAutoName: true,
+        autoCategorizeBaseDir: useAutoCategory ? baseDir : null,
+        categoryName,
         customHeaders: { ...customHeaders },
         connections,
         speedLimit,
         status: startImmediately ? 'queued' : 'paused',
         getDiskSpaceFn: this._getDiskSpace,
+        getCategoriesFn: () => this.settings.categories,
       });
 
       this._attachTaskListeners(task);
@@ -441,9 +493,30 @@ class DownloadManager extends EventEmitter {
   }
 
   async updateSettings(partial) {
+    let nextCategories = this.settings.categories;
+    if (partial.resetCategories) {
+      nextCategories = cloneDefaultCategories();
+    } else if (Array.isArray(partial.categories)) {
+      nextCategories = partial.categories
+        .filter((c) => c && c.id && c.folder)
+        .map((c) => ({
+          id: String(c.id),
+          name: String(c.name || c.folder).trim(),
+          folder: sanitizeFilename(String(c.folder).trim()),
+          extensions: Array.isArray(c.extensions)
+            ? c.extensions.map((e) => String(e).replace(/^\./, '').trim().toLowerCase()).filter(Boolean)
+            : [],
+        }));
+    }
+
+    const cleanPartial = { ...partial };
+    delete cleanPartial.resetCategories;
+
     this.settings = {
       ...this.settings,
-      ...partial,
+      ...cleanPartial,
+      categories: nextCategories,
+      autoCategorize: cleanPartial.autoCategorize !== undefined ? Boolean(cleanPartial.autoCategorize) : this.settings.autoCategorize !== false,
       defaultConnections: Math.max(1, Math.min(16, Number(partial.defaultConnections ?? this.settings.defaultConnections) || 8)),
       maxConcurrentDownloads: Math.max(1, Math.min(10, Number(partial.maxConcurrentDownloads ?? this.settings.maxConcurrentDownloads) || 3)),
       globalSpeedLimit: Math.max(0, Number(partial.globalSpeedLimit ?? this.settings.globalSpeedLimit) || 0),

@@ -340,8 +340,66 @@ function extractUrlsFromText(rawText) {
   return result;
 }
 
+const DEFAULT_CATEGORIES = [
+  {
+    id: 'compressed',
+    name: 'Arsip',
+    folder: 'Arsip',
+    extensions: ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'zst', 'cab'],
+  },
+  {
+    id: 'programs',
+    name: 'Program & ISO',
+    folder: 'Program',
+    extensions: ['exe', 'msi', 'msix', 'iso', 'img', 'dmg', 'pkg', 'deb', 'rpm', 'apk', 'appimage', 'bin', 'vhd', 'vhdx', 'vmdk', 'ova'],
+  },
+  {
+    id: 'video',
+    name: 'Video',
+    folder: 'Video',
+    extensions: ['mp4', 'mkv', 'avi', 'mov', 'webm', 'flv', 'wmv', 'm4v', 'ts'],
+  },
+  {
+    id: 'music',
+    name: 'Musik',
+    folder: 'Musik',
+    extensions: ['mp3', 'flac', 'wav', 'aac', 'ogg', 'm4a', 'opus', 'wma'],
+  },
+  {
+    id: 'documents',
+    name: 'Dokumen',
+    folder: 'Dokumen',
+    extensions: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'epub', 'txt', 'csv', 'md', 'rtf'],
+  },
+  {
+    id: 'datasets',
+    name: 'Dataset & AI',
+    folder: 'Dataset',
+    extensions: ['safetensors', 'gguf', 'pt', 'pth', 'onnx', 'parquet', 'sql', 'sqlite', 'db', 'jsonl', 'h5'],
+  },
+];
+
+function cloneDefaultCategories() {
+  return DEFAULT_CATEGORIES.map((c) => ({ ...c, extensions: [...c.extensions] }));
+}
+
+function resolveCategoryForFile(fileName, categories = DEFAULT_CATEGORIES) {
+  if (!fileName || typeof fileName !== 'string' || !Array.isArray(categories)) return null;
+  const ext = path.extname(fileName).replace(/^\./, '').toLowerCase().trim();
+  if (!ext) return null;
+  for (const cat of categories) {
+    if (Array.isArray(cat.extensions) && cat.extensions.includes(ext)) {
+      return cat;
+    }
+  }
+  return null;
+}
+
 module.exports = {
   DEFAULT_USER_AGENT,
+  DEFAULT_CATEGORIES,
+  cloneDefaultCategories,
+  resolveCategoryForFile,
   getHttpModule,
   sanitizeFilename,
   parseContentDisposition,

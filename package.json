@@ -1,6 +1,6 @@
 {
   "name": "icarus-dm",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Icarus DM — High-speed multi-connection desktop download manager for large files and direct links",
   "author": "Icarus DM",
   "main": "src/main/main.js",

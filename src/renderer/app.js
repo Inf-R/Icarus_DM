@@ -7,6 +7,8 @@
       downloadDir: '',
       rememberSaveDir: false,
       rememberedSaveDir: '',
+      autoCategorize: true,
+      categories: [],
       defaultConnections: 8,
       maxConcurrentDownloads: 3,
       globalSpeedLimit: 0,
@@ -29,6 +31,7 @@
     refreshCapturedHeaders: null,
     lastProbe: null,
     lastAddDisk: null,
+    addFolderManuallyPicked: false,
     capturedHeaders: null,
     bridge: {
       listening: false,
@@ -585,6 +588,61 @@
     $(id).classList.add('hidden');
   }
 
+  function matchCategoryClient(fileName) {
+    if (!fileName || !Array.isArray(state.settings.categories)) return null;
+    const clean = fileName.split('?')[0].split('#')[0];
+    const dot = clean.lastIndexOf('.');
+    if (dot < 0) return null;
+    const ext = clean.slice(dot + 1).toLowerCase().trim();
+    if (!ext) return null;
+    return state.settings.categories.find((c) => Array.isArray(c.extensions) && c.extensions.includes(ext)) || null;
+  }
+
+  function joinPathClient(base, sub) {
+    if (!base) return sub || '';
+    const sep = base.includes('\\') ? '\\' : '/';
+    return base.replace(/[\\/]+$/, '') + sep + sub;
+  }
+
+  function applyAutoCategoryPreview() {
+    const badge = $('add-category-badge');
+    const usingRemembered = Boolean(state.settings.rememberSaveDir && state.settings.rememberedSaveDir);
+
+    if (state.addFolderManuallyPicked) {
+      badge.classList.add('hidden');
+      updateResetFolderVisibility('add-folder', 'btn-add-reset-folder');
+      return;
+    }
+
+    if (usingRemembered) {
+      $('add-folder').value = state.settings.rememberedSaveDir;
+      badge.textContent = 'Path diingat';
+      badge.className = 'cat-badge remembered';
+      updateResetFolderVisibility('add-folder', 'btn-add-reset-folder');
+      return;
+    }
+
+    const fileName =
+      $('add-filename').value.trim() ||
+      (state.lastProbe && state.lastProbe.fileName) ||
+      ($('add-url').value.trim().split('/').pop() || '').split('?')[0];
+
+    if (state.settings.autoCategorize !== false) {
+      const cat = matchCategoryClient(fileName);
+      if (cat && cat.folder) {
+        $('add-folder').value = joinPathClient(state.settings.downloadDir, cat.folder);
+        badge.textContent = `Kategori otomatis: ${cat.name}`;
+        badge.className = 'cat-badge';
+        updateResetFolderVisibility('add-folder', 'btn-add-reset-folder');
+        return;
+      }
+    }
+
+    $('add-folder').value = state.settings.downloadDir;
+    badge.classList.add('hidden');
+    updateResetFolderVisibility('add-folder', 'btn-add-reset-folder');
+  }
+
   function updateResetFolderVisibility(inputId = 'add-folder', btnId = 'btn-add-reset-folder') {
     const current = ($(inputId).value || '').trim();
     const isDifferent = Boolean(current && state.settings.downloadDir && current !== state.settings.downloadDir);
@@ -680,6 +738,7 @@
     const usingRemembered = Boolean(state.settings.rememberSaveDir && state.settings.rememberedSaveDir);
     $('batch-folder').value = usingRemembered ? state.settings.rememberedSaveDir : state.settings.downloadDir;
     $('batch-remember-path').checked = usingRemembered;
+    $('batch-auto-category').checked = !usingRemembered && state.settings.autoCategorize !== false;
     updateResetFolderVisibility('batch-folder', 'btn-batch-reset-folder');
     $('batch-connections').value = state.settings.defaultConnections;
     $('batch-conn-val').textContent = state.settings.defaultConnections;
@@ -722,6 +781,7 @@
   async function openAddModal(prefillUrl = '', capturedMeta = null) {
     state.lastProbe = null;
     state.lastAddDisk = null;
+    state.addFolderManuallyPicked = false;
     state.capturedHeaders = capturedMeta && capturedMeta.customHeaders ? { ...capturedMeta.customHeaders } : null;
     $('probe-summary').classList.add('hidden');
     $('probe-status').textContent = '';
@@ -729,9 +789,7 @@
     $('btn-submit-add').disabled = false;
     $('add-filename').value = (capturedMeta && capturedMeta.fileName) || '';
     const usingRemembered = Boolean(state.settings.rememberSaveDir && state.settings.rememberedSaveDir);
-    $('add-folder').value = usingRemembered ? state.settings.rememberedSaveDir : state.settings.downloadDir;
     $('add-remember-path').checked = usingRemembered;
-    updateResetFolderVisibility('add-folder', 'btn-add-reset-folder');
     $('add-connections').value = state.settings.defaultConnections;
     $('add-conn-val').textContent = state.settings.defaultConnections;
     $('add-limit').value = '0';
@@ -751,6 +809,7 @@
       }
     }
     $('add-url').value = initialUrl;
+    applyAutoCategoryPreview();
 
     openModal('modal-add');
     $('add-url').focus();
@@ -799,6 +858,7 @@
       if (!$('add-filename').value.trim() && info.fileName) {
         $('add-filename').value = info.fileName;
       }
+      applyAutoCategoryPreview();
       const isHtml = (info.mimeType || '').toLowerCase().includes('text/html');
       if (isHtml) {
         statusEl.textContent =
@@ -822,6 +882,34 @@
     }
   }
 
+  function renderCategoryEditor(categories) {
+    const list = $('set-categories-list');
+    list.innerHTML = (categories || [])
+      .map(
+        (cat) => `
+        <div class="cat-editor-row" data-cat-id="${escapeHtml(cat.id)}" data-cat-name="${escapeHtml(cat.name)}">
+          <input type="text" class="cat-folder-input" value="${escapeHtml(cat.folder)}" placeholder="Subfolder" title="Nama subfolder untuk ${escapeHtml(cat.name)}" />
+          <input type="text" class="cat-ext-input" value="${escapeHtml((cat.extensions || []).join(', '))}" placeholder="zip, rar, 7z" title="Daftar ekstensi (pisahkan koma)" />
+        </div>
+      `
+      )
+      .join('');
+  }
+
+  function readCategoriesFromEditor() {
+    const rows = document.querySelectorAll('#set-categories-list .cat-editor-row');
+    return Array.from(rows).map((row) => ({
+      id: row.dataset.catId,
+      name: row.dataset.catName,
+      folder: row.querySelector('.cat-folder-input').value.trim() || row.dataset.catName,
+      extensions: row
+        .querySelector('.cat-ext-input')
+        .value.split(',')
+        .map((s) => s.replace(/^\./, '').trim().toLowerCase())
+        .filter(Boolean),
+    }));
+  }
+
   function openSettingsModal() {
     $('set-folder').value = state.settings.downloadDir;
     $('set-connections').value = state.settings.defaultConnections;
@@ -830,8 +918,10 @@
       state.settings.globalSpeedLimit > 0
         ? (state.settings.globalSpeedLimit / (1024 * 1024)).toFixed(1)
         : '0';
+    $('set-auto-categorize').checked = state.settings.autoCategorize !== false;
     $('set-minimize-tray').checked = state.settings.minimizeToTray !== false;
     $('set-launch-login').checked = Boolean(state.settings.launchAtLogin);
+    renderCategoryEditor(state.settings.categories || []);
     $('set-ext-dir').value = state.bridge.extensionDir || '';
     const st = $('set-bridge-status');
     if (state.bridge.listening) {
@@ -1028,18 +1118,27 @@
       }, 30);
     });
 
+    $('add-filename').addEventListener('input', () => {
+      applyAutoCategoryPreview();
+      refreshAddDiskInfo();
+    });
+
     $('btn-add-browse').addEventListener('click', async () => {
       const folder = await window.icarus.chooseFolder($('add-folder').value);
       if (folder) {
+        state.addFolderManuallyPicked = true;
         $('add-folder').value = folder;
+        $('add-category-badge').classList.add('hidden');
         updateResetFolderVisibility('add-folder', 'btn-add-reset-folder');
         refreshAddDiskInfo();
       }
     });
 
     $('btn-add-reset-folder').addEventListener('click', () => {
+      state.addFolderManuallyPicked = false;
       $('add-folder').value = state.settings.downloadDir;
       $('add-remember-path').checked = false;
+      $('add-category-badge').classList.add('hidden');
       updateResetFolderVisibility('add-folder', 'btn-add-reset-folder');
       refreshAddDiskInfo();
     });
@@ -1068,6 +1167,7 @@
       const folder = await window.icarus.chooseFolder($('batch-folder').value);
       if (folder) {
         $('batch-folder').value = folder;
+        $('batch-auto-category').checked = false;
         updateResetFolderVisibility('batch-folder', 'btn-batch-reset-folder');
         refreshBatchDiskInfo();
       }
@@ -1076,6 +1176,7 @@
     $('btn-batch-reset-folder').addEventListener('click', () => {
       $('batch-folder').value = state.settings.downloadDir;
       $('batch-remember-path').checked = false;
+      $('batch-auto-category').checked = state.settings.autoCategorize !== false;
       updateResetFolderVisibility('batch-folder', 'btn-batch-reset-folder');
       refreshBatchDiskInfo();
     });
@@ -1108,6 +1209,7 @@
         const result = await window.icarus.addBatchDownloads({
           urls,
           saveDir: chosenDir,
+          useAutoCategory: $('batch-auto-category').checked,
           connections: parseInt($('batch-connections').value, 10) || state.settings.defaultConnections,
           speedLimit: Math.round(limitMb * 1024 * 1024),
           startImmediately: $('batch-start-now').checked,
@@ -1239,6 +1341,13 @@
       if (folder) $('set-folder').value = folder;
     });
 
+    $('btn-reset-categories').addEventListener('click', async () => {
+      const updated = await window.icarus.updateSettings({ resetCategories: true });
+      state.settings = updated;
+      renderCategoryEditor(updated.categories || []);
+      showToast('Kategori dikembalikan ke bawaan', 'success');
+    });
+
     $('form-settings').addEventListener('submit', async (e) => {
       e.preventDefault();
       const limitMb = Math.max(0, parseFloat($('set-global-limit').value) || 0);
@@ -1247,6 +1356,8 @@
         defaultConnections: parseInt($('set-connections').value, 10) || 8,
         maxConcurrentDownloads: parseInt($('set-concurrent').value, 10) || 3,
         globalSpeedLimit: Math.round(limitMb * 1024 * 1024),
+        autoCategorize: $('set-auto-categorize').checked,
+        categories: readCategoriesFromEditor(),
         minimizeToTray: $('set-minimize-tray').checked,
         launchAtLogin: $('set-launch-login').checked,
       });

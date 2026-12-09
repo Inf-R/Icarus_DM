@@ -13,6 +13,7 @@ Aplikasi desktop *download manager* modern yang dirancang khusus untuk mengunduh
 - **Batch Download (Multi-URL & Impor `.txt`):** Tempel puluhan link sekaligus (atau impor file teks), otomatis mengekstrak & menghapus duplikat URL lalu memasukkannya ke antrean.
 - **Refresh Link Kedaluwarsa (*Update Download Address*):** Ganti URL & cookie yang *expired* tanpa mengulang dari 0% (dilengkapi validasi kecocokan ukuran file dan tangkapan otomatis dari Chrome).
 - **Disk Space Guard:** Memantau kapasitas drive tujuan secara *live* dan mencegah alokasi file bila ruang disk tidak mencukupi.
+- **Kategori Folder Otomatis (ala IDM):** Otomatis mengelompokkan unduhan ke subfolder kategori (`Arsip`, `Program`, `Video`, `Musik`, `Dokumen`, `Dataset`) yang bisa dikustomisasi di Pengaturan, sambil tetap mematuhi **Ingat path ini** bila dicentang.
 - **Ingat Path Ini & System Tray:** Mengingat folder khusus untuk unduhan *multi-part* dan tetap berjalan di System Tray saat jendela ditutup.
 - **Pintasan Cepat:** `Ctrl+N` untuk tambah URL, `Ctrl+Shift+N` untuk Batch URL, `Ctrl+V` untuk langsung menangkap link dari clipboard, `Space` untuk jeda/lanjutkan.
 

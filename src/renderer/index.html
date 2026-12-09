@@ -295,7 +295,10 @@
         </div>
 
         <div class="field">
-          <label for="add-folder">Simpan ke folder</label>
+          <div class="field-label-row">
+            <label for="add-folder">Simpan ke folder</label>
+            <span id="add-category-badge" class="cat-badge hidden"></span>
+          </div>
           <div class="input-action-row">
             <input id="add-folder" type="text" readonly />
             <button type="button" id="btn-add-browse" class="btn btn-secondary">Pilih folder</button>
@@ -393,10 +396,16 @@
           </div>
         </div>
 
-        <label class="checkbox-label">
-          <input id="batch-start-now" type="checkbox" checked />
-          <span>Mulai unduh segera (sesuai batas antrean bersamaan)</span>
-        </label>
+        <div class="field-stack">
+          <label class="checkbox-label">
+            <input id="batch-auto-category" type="checkbox" checked />
+            <span>Kelompokkan tiap file ke subfolder kategori otomatis (Arsip, Program, Video, dll.)</span>
+          </label>
+          <label class="checkbox-label">
+            <input id="batch-start-now" type="checkbox" checked />
+            <span>Mulai unduh segera (sesuai batas antrean bersamaan)</span>
+          </label>
+        </div>
 
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="modal-batch">Batal</button>
@@ -490,6 +499,10 @@
 
         <div class="field-stack">
           <label class="checkbox-label">
+            <input id="set-auto-categorize" type="checkbox" checked />
+            <span>Kelompokkan file otomatis ke subfolder kategori (ala IDM)</span>
+          </label>
+          <label class="checkbox-label">
             <input id="set-minimize-tray" type="checkbox" checked />
             <span>Tetap berjalan di System Tray saat jendela ditutup (seperti IDM/Discord)</span>
           </label>
@@ -498,6 +511,14 @@
             <span>Jalankan otomatis di latar belakang saat Windows dinyalakan</span>
           </label>
         </div>
+
+        <details class="advanced-section" id="set-categories-details">
+          <summary>Atur nama subfolder &amp; ekstensi kategori otomatis</summary>
+          <div class="cat-editor-wrap">
+            <div id="set-categories-list" class="cat-editor-list"></div>
+            <button type="button" id="btn-reset-categories" class="btn btn-xs btn-ghost">Reset kategori bawaan</button>
+          </div>
+        </details>
 
         <div class="ext-info-card">
           <div class="ext-info-head">

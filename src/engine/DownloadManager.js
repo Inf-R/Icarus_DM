@@ -18,6 +18,8 @@ class DownloadManager extends EventEmitter {
 
     this.settings = {
       downloadDir: options.downloadDir || path.join(os.homedir(), 'Downloads', 'Icarus DM'),
+      rememberSaveDir: false,
+      rememberedSaveDir: '',
       defaultConnections: 8,
       maxConcurrentDownloads: 3,
       globalSpeedLimit: 0, // bytes/sec, 0 = unlimited
@@ -107,7 +109,11 @@ class DownloadManager extends EventEmitter {
       probeInfo = await probeUrl(url, opts.customHeaders || {});
     }
 
-    const saveDir = opts.saveDir || this.settings.downloadDir;
+    const activeDefaultDir =
+      this.settings.rememberSaveDir && this.settings.rememberedSaveDir
+        ? this.settings.rememberedSaveDir
+        : this.settings.downloadDir;
+    const saveDir = opts.saveDir || activeDefaultDir;
     const rawFileName = opts.fileName || (probeInfo && probeInfo.fileName) || 'download.bin';
     const safeName = sanitizeFilename(rawFileName);
     const uniqueSavePath = await getUniqueFilePath(saveDir, safeName);
@@ -261,6 +267,9 @@ class DownloadManager extends EventEmitter {
 
     if (this.settings.downloadDir) {
       await fsp.mkdir(this.settings.downloadDir, { recursive: true });
+    }
+    if (this.settings.rememberSaveDir && this.settings.rememberedSaveDir) {
+      await fsp.mkdir(this.settings.rememberedSaveDir, { recursive: true });
     }
 
     await fsp.writeFile(this.settingsFile, JSON.stringify(this.settings, null, 2), 'utf8');

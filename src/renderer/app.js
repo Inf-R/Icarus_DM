@@ -5,6 +5,8 @@
     tasks: new Map(),
     settings: {
       downloadDir: '',
+      rememberSaveDir: false,
+      rememberedSaveDir: '',
       defaultConnections: 8,
       maxConcurrentDownloads: 3,
       globalSpeedLimit: 0,
@@ -139,7 +141,11 @@
       limitTag.classList.add('hidden');
     }
 
-    $('status-folder-link').textContent = state.settings.downloadDir || '—';
+    const usingRemembered = Boolean(state.settings.rememberSaveDir && state.settings.rememberedSaveDir);
+    $('status-folder-label').textContent = usingRemembered ? 'Path diingat:' : 'Folder default:';
+    $('status-folder-link').textContent = usingRemembered
+      ? state.settings.rememberedSaveDir
+      : state.settings.downloadDir || '—';
     $('status-connections-info').textContent = `Default ${state.settings.defaultConnections} koneksi · Maks ${state.settings.maxConcurrentDownloads} bersamaan`;
     $('status-active-info').textContent = `${active} aktif · ${queued} antrean`;
 
@@ -570,6 +576,12 @@
     $(id).classList.add('hidden');
   }
 
+  function updateResetFolderVisibility() {
+    const current = ($('add-folder').value || '').trim();
+    const isDifferent = Boolean(current && state.settings.downloadDir && current !== state.settings.downloadDir);
+    $('btn-add-reset-folder').classList.toggle('hidden', !isDifferent);
+  }
+
   async function openAddModal(prefillUrl = '', capturedMeta = null) {
     state.lastProbe = null;
     state.capturedHeaders = capturedMeta && capturedMeta.customHeaders ? { ...capturedMeta.customHeaders } : null;
@@ -577,7 +589,10 @@
     $('probe-status').textContent = '';
     $('probe-status').className = 'field-hint';
     $('add-filename').value = (capturedMeta && capturedMeta.fileName) || '';
-    $('add-folder').value = state.settings.downloadDir;
+    const usingRemembered = Boolean(state.settings.rememberSaveDir && state.settings.rememberedSaveDir);
+    $('add-folder').value = usingRemembered ? state.settings.rememberedSaveDir : state.settings.downloadDir;
+    $('add-remember-path').checked = usingRemembered;
+    updateResetFolderVisibility();
     $('add-connections').value = state.settings.defaultConnections;
     $('add-conn-val').textContent = state.settings.defaultConnections;
     $('add-limit').value = '0';
@@ -868,7 +883,16 @@
 
     $('btn-add-browse').addEventListener('click', async () => {
       const folder = await window.icarus.chooseFolder($('add-folder').value);
-      if (folder) $('add-folder').value = folder;
+      if (folder) {
+        $('add-folder').value = folder;
+        updateResetFolderVisibility();
+      }
+    });
+
+    $('btn-add-reset-folder').addEventListener('click', () => {
+      $('add-folder').value = state.settings.downloadDir;
+      $('add-remember-path').checked = false;
+      updateResetFolderVisibility();
     });
 
     $('form-add-download').addEventListener('submit', async (e) => {
@@ -883,11 +907,26 @@
       try {
         const limitMb = Math.max(0, parseFloat($('add-limit').value) || 0);
         const probeMatches = state.lastProbe && state.lastProbe.originalUrl === url;
+        const chosenDir = $('add-folder').value.trim() || state.settings.downloadDir;
+        const rememberPath = $('add-remember-path').checked;
+
+        // Persist "Ingat path ini" preference so subsequent downloads (and Chrome auto-capture) reuse it
+        if (
+          rememberPath !== Boolean(state.settings.rememberSaveDir) ||
+          (rememberPath && chosenDir !== state.settings.rememberedSaveDir)
+        ) {
+          const updatedSettings = await window.icarus.updateSettings({
+            rememberSaveDir: rememberPath,
+            rememberedSaveDir: rememberPath ? chosenDir : '',
+          });
+          state.settings = updatedSettings;
+          renderStats();
+        }
 
         const opts = {
           url,
           fileName: $('add-filename').value.trim() || (probeMatches ? state.lastProbe.fileName : undefined),
-          saveDir: $('add-folder').value.trim() || state.settings.downloadDir,
+          saveDir: chosenDir,
           connections: parseInt($('add-connections').value, 10) || state.settings.defaultConnections,
           speedLimit: Math.round(limitMb * 1024 * 1024),
           startImmediately: $('add-start-now').checked,

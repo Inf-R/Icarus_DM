@@ -222,7 +222,7 @@
     <!-- Status Bar -->
     <footer class="statusbar">
       <div class="status-left">
-        <span>Folder default:</span>
+        <span id="status-folder-label">Folder default:</span>
         <button id="status-folder-link" class="link-btn" title="Klik untuk ubah di pengaturan">—</button>
       </div>
       <div class="status-right">
@@ -286,6 +286,13 @@
           <div class="input-action-row">
             <input id="add-folder" type="text" readonly />
             <button type="button" id="btn-add-browse" class="btn btn-secondary">Pilih folder</button>
+          </div>
+          <div class="path-remember-row">
+            <label class="checkbox-label checkbox-sm">
+              <input id="add-remember-path" type="checkbox" />
+              <span>Ingat path ini untuk unduhan berikutnya</span>
+            </label>
+            <button type="button" id="btn-add-reset-folder" class="link-btn hidden">Gunakan folder default</button>
           </div>
         </div>
 

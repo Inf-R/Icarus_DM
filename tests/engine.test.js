@@ -204,7 +204,7 @@ async function runTests() {
     console.log('      PASS (recovered automatically & verified SHA-256)');
 
     // Test 4: Single-connection fallback when HEAD is 405 and Range is unsupported
-    console.log('[4/4] Testing single-connection fallback (no Range, HEAD 405)...');
+    console.log('[4/5] Testing single-connection fallback (no Range, HEAD 405)...');
     const t4 = await manager2.addDownload({
       url: `${baseUrl}/single-stream`,
       fileName: 'single.bin',
@@ -215,8 +215,29 @@ async function runTests() {
     assert.strictEqual(hash4, expectedSha256, 'SHA-256 mismatch on single-stream fallback');
     console.log('      PASS (fallback streaming verified SHA-256)');
 
+    // Test 5: Remembered save directory persists and is used when saveDir is omitted
+    console.log('[5/5] Testing "Ingat path ini" remembered save path...');
+    const customDir = path.join(tmpRoot, 'custom-game-parts');
+    await manager2.updateSettings({ rememberSaveDir: true, rememberedSaveDir: customDir });
+    const t5 = await manager2.addDownload({
+      url: `${baseUrl}/ranged-file`,
+      fileName: 'part02.rar',
+      connections: 4,
+    });
+    assert.strictEqual(path.dirname(t5.savePath), customDir, 'Should save into rememberedSaveDir');
+    await waitForStatus(manager2, t5.id, 'completed');
+    await manager2.updateSettings({ rememberSaveDir: false, rememberedSaveDir: '' });
+    const t6 = await manager2.addDownload({
+      url: `${baseUrl}/ranged-file`,
+      fileName: 'back-to-default.rar',
+      connections: 2,
+      startImmediately: false,
+    });
+    assert.strictEqual(path.dirname(t6.savePath), downloadDir, 'Should revert to default downloadDir when unchecked');
+    console.log('      PASS (remembered path saved and reverted cleanly)');
+
     await manager2.shutdown();
-    console.log('\nAll 4 Icarus DM engine integration tests PASSED!');
+    console.log('\nAll 5 Icarus DM engine integration tests PASSED!');
   } finally {
     server.close();
     await fsp.rm(tmpRoot, { recursive: true, force: true });

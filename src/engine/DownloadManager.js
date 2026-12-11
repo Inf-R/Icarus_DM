@@ -225,7 +225,7 @@ class DownloadManager extends EventEmitter {
       isAutoName: Boolean(opts.isAutoName),
       categoryName: resolvedDir.categoryName,
       customHeaders: opts.customHeaders || {},
-      connections: Math.max(1, Math.min(16, Number(opts.connections) || this.settings.defaultConnections)),
+      connections: Math.max(1, Math.min(32, Number(opts.connections) || this.settings.defaultConnections)),
       speedLimit: Math.max(0, Number(opts.speedLimit) || 0),
       status: opts.startImmediately === false ? 'paused' : 'queued',
       getDiskSpaceFn: this._getDiskSpace,
@@ -261,7 +261,7 @@ class DownloadManager extends EventEmitter {
         : Boolean(!opts.saveDir && !this.settings.rememberSaveDir && this.settings.autoCategorize !== false);
     await fsp.mkdir(baseDir, { recursive: true });
 
-    const connections = Math.max(1, Math.min(16, Number(opts.connections) || this.settings.defaultConnections));
+    const connections = Math.max(1, Math.min(32, Number(opts.connections) || this.settings.defaultConnections));
     const speedLimit = Math.max(0, Number(opts.speedLimit) || 0);
     const startImmediately = opts.startImmediately !== false;
     const customHeaders = opts.customHeaders || {};
@@ -517,7 +517,7 @@ class DownloadManager extends EventEmitter {
       ...cleanPartial,
       categories: nextCategories,
       autoCategorize: cleanPartial.autoCategorize !== undefined ? Boolean(cleanPartial.autoCategorize) : this.settings.autoCategorize !== false,
-      defaultConnections: Math.max(1, Math.min(16, Number(partial.defaultConnections ?? this.settings.defaultConnections) || 8)),
+      defaultConnections: Math.max(1, Math.min(32, Number(partial.defaultConnections ?? this.settings.defaultConnections) || 8)),
       maxConcurrentDownloads: Math.max(1, Math.min(10, Number(partial.maxConcurrentDownloads ?? this.settings.maxConcurrentDownloads) || 3)),
       globalSpeedLimit: Math.max(0, Number(partial.globalSpeedLimit ?? this.settings.globalSpeedLimit) || 0),
     };

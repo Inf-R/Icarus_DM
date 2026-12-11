@@ -7,7 +7,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-1.4.0-f59e0b?style=flat-square" alt="Version 1.4.0" />
+    <img src="https://img.shields.io/badge/version-1.5.0-f59e0b?style=flat-square" alt="Version 1.5.0" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0ea5e9?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/Electron-35-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 35" />
     <img src="https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js" />
@@ -74,7 +74,7 @@ Pantau seluruh antrean unduhan, grafik kecepatan *real-time*, serta progres tiap
 ## ✨ Fitur Utama
 
 ### ⚡ Performa & Keandalan Engine
-* **Multi-Connection Segmented Download (1–16 koneksi):** Memecah file menggunakan HTTP `Range` dan menulis langsung ke *offset* file `.icarus` yang sudah diprealokasi—tanpa proses penggabungan (*merge*) yang lambat dan hemat RAM walau mengunduh file puluhan GB.
+* **Multi-Connection Segmented Download (1–32 koneksi):** Memecah file menggunakan HTTP `Range`, menampung di RAM buffer **2 MB per segmen**, lalu menulis paralel via `writev()` langsung ke *offset* file `.icarus` yang sudah diprealokasi—tanpa proses *merge* lambat, mendukung HTTP Keep-Alive + `TCP_NODELAY`, dan hemat RAM walau mengunduh file puluhan GB.
 * **Dynamic Segment Splitting (ala IDM):** Saat satu koneksi selesai lebih cepat, engine otomatis memecah sisa segmen milik koneksi lain agar bandwidth tetap maksimal hingga 100%.
 * **Pause & Resume Lintas Sesi:** Progres per segmen disimpan otomatis ke disk (`downloads.json`) sehingga aman jika aplikasi ditutup atau PC dimatikan.
 * **Auto-Retry Exponential Backoff:** Menyambung ulang segmen secara otomatis ketika koneksi terputus atau *stall* di tengah jalan.
@@ -106,7 +106,7 @@ flowchart LR
     MAIN["Main Process + System Tray<br/>Single-Instance Lock & IPC"]
     UI["Renderer UI<br/>Segment Map · Batch · Refresh Link · SHA-256"]
     DM["DownloadManager<br/>Antrean · Auto-Category · Disk Space Guard"]
-    TASK["DownloadTask Workers (1-16)<br/>HTTP Range + Dynamic Splitting + Auto-Retry"]
+    TASK["DownloadTask Workers (1-32)<br/>HTTP Range + 2MB writev + Dynamic Splitting"]
   end
 
   DISK[("Pre-allocated .icarus File<br/>→ Final File di Folder Tujuan")]
@@ -124,7 +124,7 @@ flowchart LR
 ## 📦 Instalasi & Cara Pakai
 
 ### Opsi 1: Menggunakan Installer Windows (Disarankan)
-1. Unduh **`Icarus-DM-Setup-1.4.0.exe`** (installer lengkap dengan shortcut Desktop & Start Menu) atau **`Icarus-DM-Portable-1.4.0.exe`** (tanpa instalasi) dari halaman **[Releases](https://github.com/Inf-R/Icarus_DM/releases)**.
+1. Unduh **`Icarus-DM-Setup-1.5.0.exe`** (installer lengkap dengan shortcut Desktop & Start Menu) atau **`Icarus-DM-Portable-1.5.0.exe`** (tanpa instalasi) dari halaman **[Releases](https://github.com/Inf-R/Icarus_DM/releases)**.
 2. Jalankan installer dan buka **Icarus DM**.
 3. Aplikasi otomatis mendengarkan integrasi browser di `127.0.0.1:17420` dan tetap siaga di **System Tray** saat jendela ditutup.
 
@@ -203,5 +203,5 @@ Menjalankan seluruh 3 suite pengujian integrasi (total **13 skenario** dengan ve
 npm run build:win
 ```
 Hasil build tersedia di folder `dist/`:
-* `Icarus-DM-Setup-1.4.0.exe` (NSIS Installer x64)
-* `Icarus-DM-Portable-1.4.0.exe` (Portable x64)
+* `Icarus-DM-Setup-1.5.0.exe` (NSIS Installer x64)
+* `Icarus-DM-Portable-1.5.0.exe` (Portable x64)

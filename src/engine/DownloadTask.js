@@ -18,10 +18,13 @@ const {
 
 const MAX_CONNECTIONS = 32;
 const MIN_CHUNK_SIZE_FOR_MULTI = 256 * 1024; // 256 KB minimum per segment
-const MIN_SPLIT_REMAINING = 256 * 1024; // Split active segment when >= 512 KB remains (aggressive slow-tail rescue)
-const WRITE_BUFFER_THRESHOLD = 2 * 1024 * 1024; // 2 MB RAM coalescing buffer per segment (IDM-style)
+const MIN_SPLIT_REMAINING = 256 * 1024; // Split active segment when >= 512 KB remains
+const MAX_TASK_RAM_BUDGET = 96 * 1024 * 1024; // 96 MB adaptive RAM cap across all double-buffers
+const MIN_WRITE_BUFFER = 512 * 1024; // 512 KB floor per buffer
+const MAX_WRITE_BUFFER = 4 * 1024 * 1024; // 4 MB ceiling per buffer
 const SOCKET_HIGH_WATER_MARK = 512 * 1024; // 512 KB socket read buffer
 const MAX_RETRIES_PER_CHUNK = 8;
+const MAX_SLOW_RESCUES_PER_SEGMENT = 2; // Hard cap to avoid server rate-limit / 429
 const STALL_TIMEOUT_MS = 25000;
 
 /**
@@ -106,6 +109,12 @@ class DownloadTask extends EventEmitter {
     this.createdAt = data.createdAt || Date.now();
     this.completedAt = data.completedAt || null;
 
+    // Conservative slow-segment rescue tuning (overridable for tests)
+    this._slowRescueSeconds = Number(data.slowRescueSeconds) || 5;
+    this._slowRescueWarmupMs = Number(data.slowRescueWarmupMs) || 3000;
+    this._slowRescueMinPeerSpeed = Number(data.slowRescueMinPeerSpeed) || 512 * 1024; // 512 KB/s
+    this._slowRescueCountTotal = 0;
+
     // Segments: [{ id, start, end, downloaded (flushed on disk), received (in-flight + disk), status }]
     this.segments = Array.isArray(data.segments)
       ? data.segments.map((s) => ({
@@ -127,8 +136,18 @@ class DownloadTask extends EventEmitter {
     this._speedBytesSinceLastTick = 0;
     this._currentSpeed = 0;
     this._progressTimer = null;
+    this._slowMonitorTimer = null;
     this._limiter = new SpeedLimiter(this.speedLimit);
     this._nextSegmentId = this.segments.reduce((m, s) => Math.max(m, s.id + 1), 0);
+  }
+
+  /**
+   * Adaptive per-buffer threshold keeping 2 ping-pong buffers per connection within MAX_TASK_RAM_BUDGET.
+   */
+  _getWriteBufferThreshold() {
+    const activeSlots = Math.max(1, this.connections);
+    const perBuffer = Math.floor(MAX_TASK_RAM_BUDGET / (activeSlots * 2));
+    return Math.max(MIN_WRITE_BUFFER, Math.min(MAX_WRITE_BUFFER, perBuffer));
   }
 
   _sumDownloaded() {
@@ -253,6 +272,7 @@ class DownloadTask extends EventEmitter {
       sha256: this.sha256,
       createdAt: this.createdAt,
       completedAt: this.completedAt,
+      slowRescues: this._slowRescueCountTotal,
       segments: this.segments.map((s) => {
         const segSize = s.end >= s.start ? s.end - s.start + 1 : 0;
         const shown = this.status === 'downloading' && s.received !== undefined ? s.received : s.downloaded;
@@ -324,6 +344,7 @@ class DownloadTask extends EventEmitter {
       this._speedBytesSinceLastTick = 0;
       this._currentSpeed = 0;
       this._startProgressTicker();
+      this._startSlowSegmentMonitor();
       this.emit('stateChange', this.getSnapshot());
 
       await fsp.mkdir(path.dirname(this.savePath), { recursive: true });
@@ -345,7 +366,7 @@ class DownloadTask extends EventEmitter {
       }
       this.status = 'error';
       this.error = err.message || 'Gagal mengunduh file';
-      this._stopProgressTicker();
+      this._stopTimers();
       await this._flushAndClose();
       this._destroyAgents();
       this.emit('stateChange', this.getSnapshot());
@@ -358,10 +379,10 @@ class DownloadTask extends EventEmitter {
     if (this._abortController) {
       this._abortController.abort();
     }
-    this._stopProgressTicker();
+    this._stopTimers();
     this._currentSpeed = 0;
 
-    // Wait for active workers to flush their buffered RAM chunks before closing FileHandle!
+    // Wait for active workers to flush their buffered RAM chunks before closing FileHandle
     if (this._workersPromise) {
       try {
         await this._workersPromise;
@@ -377,6 +398,7 @@ class DownloadTask extends EventEmitter {
     for (const seg of this.segments) {
       if (seg.status === 'downloading') seg.status = 'paused';
       seg.received = seg.downloaded;
+      seg._rescueAbort = null;
     }
     this.downloadedBytes = this._sumDownloaded();
     this.emit('stateChange', this.getSnapshot());
@@ -387,7 +409,7 @@ class DownloadTask extends EventEmitter {
     if (this._abortController) {
       this._abortController.abort();
     }
-    this._stopProgressTicker();
+    this._stopTimers();
     this._currentSpeed = 0;
 
     if (this._workersPromise) {
@@ -438,7 +460,6 @@ class DownloadTask extends EventEmitter {
   }
 
   async _runSegmentedDownload(signal) {
-    // Initialize segments on first start
     if (this.segments.length === 0) {
       const effectiveConns = Math.max(
         1,
@@ -465,7 +486,6 @@ class DownloadTask extends EventEmitter {
       }
     }
 
-    // Open or create pre-allocated .icarus file
     const tempExists = fs.existsSync(this.tempPath);
     if (tempExists) {
       this._fileHandle = await fsp.open(this.tempPath, 'r+');
@@ -485,7 +505,6 @@ class DownloadTask extends EventEmitter {
 
     this._ensureAgents();
 
-    // Worker pool loop with aggressive IDM-style dynamic work stealing
     const workerErrors = [];
     const maxWorkers = Math.min(this.connections, Math.max(this.segments.length, this.connections));
     const maxTotalSegments = Math.max(this.connections * 4, 64);
@@ -499,7 +518,7 @@ class DownloadTask extends EventEmitter {
       );
       if (pending) return pending;
 
-      // 2. Aggressive dynamic segmentation (work stealing): split the active segment with largest remaining bytes
+      // 2. Dynamic segmentation (work stealing): split active segment with largest remaining bytes
       let largest = null;
       let maxRemaining = 0;
       for (const seg of this.segments) {
@@ -514,7 +533,6 @@ class DownloadTask extends EventEmitter {
       }
 
       if (largest && maxRemaining >= MIN_SPLIT_REMAINING * 2 && this.segments.length < maxTotalSegments) {
-        // Split strictly after largest.received so already-buffered RAM bytes never overlap the stolen segment!
         const currentPos = largest.start + (largest.received !== undefined ? largest.received : largest.downloaded);
         const splitPoint = currentPos + Math.floor(maxRemaining / 2);
         const newSeg = {
@@ -527,7 +545,6 @@ class DownloadTask extends EventEmitter {
         };
         largest.end = splitPoint - 1;
         this.segments.push(newSeg);
-        // Keep segments ordered visually by start offset
         this.segments.sort((a, b) => a.start - b.start);
         return newSeg;
       }
@@ -542,6 +559,7 @@ class DownloadTask extends EventEmitter {
 
         seg.status = 'downloading';
         seg.received = seg.downloaded;
+        seg._rescueCount = seg._rescueCount || 0;
         this._activeWorkers += 1;
         try {
           await this._downloadSegmentWithRetry(seg, signal);
@@ -552,6 +570,7 @@ class DownloadTask extends EventEmitter {
             this._abortController.abort();
           }
         } finally {
+          seg._rescueAbort = null;
           this._activeWorkers = Math.max(0, this._activeWorkers - 1);
         }
       }
@@ -573,7 +592,6 @@ class DownloadTask extends EventEmitter {
       return;
     }
 
-    // Verify all segments durably completed on disk
     const allDone = this.segments.every((s) => s.start + s.downloaded > s.end);
     if (!allDone) {
       throw new Error('Beberapa segmen belum selesai diunduh');
@@ -584,10 +602,16 @@ class DownloadTask extends EventEmitter {
 
   async _downloadSegmentWithRetry(seg, signal) {
     let attempt = 0;
+    let forceFreshSocket = false;
 
     while (!signal.aborted) {
-      // Align received to durable on-disk offset before each HTTP attempt
       seg.received = seg.downloaded;
+      seg._rescued = false;
+      seg._slowTicks = 0;
+      seg._bytesInWindow = 0;
+      seg._recentSpeed = 0;
+      seg._startedAt = Date.now();
+
       const rangeStart = seg.start + seg.downloaded;
       if (rangeStart > seg.end) {
         seg.status = 'completed';
@@ -595,14 +619,25 @@ class DownloadTask extends EventEmitter {
       }
 
       try {
-        await this._streamSegmentRange(seg, rangeStart, signal);
+        await this._streamSegmentRange(seg, rangeStart, signal, forceFreshSocket);
+        forceFreshSocket = false;
+
         if (seg.start + seg.downloaded > seg.end) {
           seg.status = 'completed';
           return;
         }
         if (signal.aborted) return;
+
+        // If proactively rescued from a slow CDN edge, reconnect politely on a fresh socket without counting as an error
+        if (seg._rescued) {
+          forceFreshSocket = true;
+          await sleepAbortable(150, signal);
+          continue;
+        }
+
         throw new Error('Koneksi terputus sebelum segmen selesai');
       } catch (err) {
+        forceFreshSocket = false;
         if (signal.aborted) return;
         attempt += 1;
         if (attempt > MAX_RETRIES_PER_CHUNK) {
@@ -615,31 +650,33 @@ class DownloadTask extends EventEmitter {
   }
 
   /**
-   * Streams a segment range into a 2 MB RAM coalescing buffer and flushes in parallel via writev().
+   * Streams a segment range with adaptive double-buffering (zero res.pause() while disk keeps up).
    */
-  _streamSegmentRange(seg, rangeStart, signal) {
+  _streamSegmentRange(seg, rangeStart, signal, forceFreshSocket = false) {
     return new Promise((resolve, reject) => {
       const mod = getHttpModule(this.finalUrl);
       const parsed = new URL(this.finalUrl);
-      const agent = this._getAgentForUrl(this.finalUrl);
+      const agent = forceFreshSocket ? false : this._getAgentForUrl(this.finalUrl);
+      const bufferThreshold = this._getWriteBufferThreshold();
 
       const headers = {
         'User-Agent': DEFAULT_USER_AGENT,
         Accept: '*/*',
         'Accept-Encoding': 'identity',
-        Connection: 'keep-alive',
+        Connection: forceFreshSocket ? 'close' : 'keep-alive',
         Range: `bytes=${rangeStart}-${seg.end}`,
         ...this.customHeaders,
       };
 
-      // Per-segment local coalescing buffer (flushed via parallel disjoint-offset writev)
+      // Double-buffering state: up to 1 writev() in flight while socket fills the next buffer!
       let bufChunks = [];
       let bufBytes = 0;
       let nextWriteOffset = rangeStart;
+      let isFlushing = false;
       let segFlushChain = Promise.resolve();
       let flushError = null;
 
-      const flushLocalBuffer = () => {
+      const kickBackgroundFlush = () => {
         if (bufBytes === 0) return segFlushChain;
         const chunksToWrite = bufChunks;
         const bytesToWrite = bufBytes;
@@ -647,9 +684,13 @@ class DownloadTask extends EventEmitter {
         bufChunks = [];
         bufBytes = 0;
         nextWriteOffset += bytesToWrite;
+        isFlushing = true;
 
         segFlushChain = segFlushChain.then(() => {
-          if (!this._fileHandle || flushError) return;
+          if (!this._fileHandle || flushError) {
+            isFlushing = false;
+            return;
+          }
           const p = this._writeBuffersAtOffset(chunksToWrite, writePos).then(() => {
             seg.downloaded += bytesToWrite;
             this.downloadedBytes += bytesToWrite;
@@ -662,6 +703,7 @@ class DownloadTask extends EventEmitter {
             })
             .finally(() => {
               this._inFlightWrites.delete(p);
+              isFlushing = false;
             });
         });
         return segFlushChain;
@@ -672,17 +714,18 @@ class DownloadTask extends EventEmitter {
         if (settled) return;
         settled = true;
         clearTimeout(stallTimer);
+        seg._rescueAbort = null;
         signal.removeEventListener('abort', onAbort);
 
-        // Flush any remaining buffered bytes to disk cleanly before resolving/rejecting!
-        flushLocalBuffer()
+        // Flush any remaining buffered bytes in Buffer B + await in-flight Buffer A cleanly
+        kickBackgroundFlush()
           .then(() => {
             const finalErr = err || flushError;
-            if (finalErr && !signal.aborted) reject(finalErr);
+            if (finalErr && !signal.aborted && !seg._rescued) reject(finalErr);
             else resolve();
           })
           .catch((fErr) => {
-            if (signal.aborted) resolve();
+            if (signal.aborted || seg._rescued) resolve();
             else reject(err || fErr);
           });
       };
@@ -719,12 +762,16 @@ class DownloadTask extends EventEmitter {
 
           res.on('data', (chunk) => {
             resetStall();
-            if (signal.aborted || !this._fileHandle || this.status !== 'downloading') {
+            if (signal.aborted || seg._rescued || !this._fileHandle || this.status !== 'downloading') {
               res.destroy();
               return;
             }
 
-            // Respect dynamic seg.end boundary (may have been shortened by work stealing!)
+            if (flushError) {
+              res.destroy();
+              return done(flushError);
+            }
+
             const currentRecvPos = seg.start + seg.received;
             const remainingAllowed = seg.end - currentRecvPos + 1;
             if (remainingAllowed <= 0) {
@@ -738,25 +785,37 @@ class DownloadTask extends EventEmitter {
             bufChunks.push(slice);
             bufBytes += len;
             seg.received += len;
+            seg._bytesInWindow = (seg._bytesInWindow || 0) + len;
             this._speedBytesSinceLastTick += len;
 
             const reachedEnd = seg.start + seg.received > seg.end;
-            const needsFlush = bufBytes >= WRITE_BUFFER_THRESHOLD || reachedEnd;
-            const needsThrottle = this._limiter.limit > 0;
-
             if (reachedEnd) {
-              // Destroy socket immediately so slow sender stops wasting bandwidth on stolen bytes
               res.destroy();
               return done();
             }
 
-            if (needsFlush || needsThrottle) {
+            const needsThrottle = this._limiter.limit > 0;
+            const bufferFull = bufBytes >= bufferThreshold;
+
+            if (bufferFull && !isFlushing && !needsThrottle) {
+              // Double-buffering fast path: flush Buffer A in background while TCP keeps filling Buffer B!
+              kickBackgroundFlush().catch((writeErr) => {
+                if (!settled) {
+                  res.destroy();
+                  done(writeErr);
+                }
+              });
+              return;
+            }
+
+            if ((bufferFull && isFlushing) || needsThrottle) {
+              // Backpressure path: wait for Buffer A to finish (caps RAM at 2x bufferThreshold) or obey speed limiter
               res.pause();
-              const flushOp = needsFlush ? flushLocalBuffer() : Promise.resolve();
-              flushOp
+              const waitOp = bufferFull ? segFlushChain.then(() => kickBackgroundFlush()) : Promise.resolve();
+              waitOp
                 .then(() => (needsThrottle ? this._limiter.consume(len, signal) : null))
                 .then(() => {
-                  if (signal.aborted) {
+                  if (signal.aborted || seg._rescued) {
                     res.destroy();
                     return done();
                   }
@@ -776,7 +835,7 @@ class DownloadTask extends EventEmitter {
           res.on('end', () => done());
           res.on('close', () => {
             if (!settled) {
-              if (signal.aborted || seg.start + seg.received > seg.end) {
+              if (signal.aborted || seg._rescued || seg.start + seg.received > seg.end) {
                 done();
               } else {
                 done(new Error('Stream ditutup oleh server sebelum selesai'));
@@ -787,7 +846,15 @@ class DownloadTask extends EventEmitter {
         }
       );
 
-      // Disable Nagle's algorithm for crisp Range requests & immediate TCP ACKs
+      // Expose conservative proactive rescue hook for this segment's active request
+      seg._rescueAbort = () => {
+        seg._rescued = true;
+        seg._rescueCount = (seg._rescueCount || 0) + 1;
+        this._slowRescueCountTotal += 1;
+        req.destroy();
+        done();
+      };
+
       req.on('socket', (socket) => {
         socket.setNoDelay(true);
       });
@@ -799,12 +866,79 @@ class DownloadTask extends EventEmitter {
       signal.addEventListener('abort', onAbort, { once: true });
 
       req.on('error', (err) => {
-        if (signal.aborted) return done();
+        if (signal.aborted || seg._rescued) return done();
         done(err);
       });
 
       req.end();
     });
+  }
+
+  /**
+   * Conservative Proactive Slow-Segment Rescue:
+   * Only rescues an outlier connection stuck < 12% of peer average for N consecutive seconds (max 2x/seg).
+   */
+  _startSlowSegmentMonitor() {
+    this._stopSlowSegmentMonitor();
+    this._slowMonitorTimer = setInterval(() => {
+      if (this.status !== 'downloading' || this._limiter.limit > 0) return;
+
+      const now = Date.now();
+      const active = this.segments.filter((s) => s.status === 'downloading');
+
+      // Update per-segment smoothed speed every 1s
+      for (const seg of active) {
+        const bytes = seg._bytesInWindow || 0;
+        seg._bytesInWindow = 0;
+        seg._recentSpeed = seg._recentSpeed > 0 ? seg._recentSpeed * 0.4 + bytes * 0.6 : bytes;
+      }
+
+      if (active.length < 3) return;
+
+      for (const seg of active) {
+        if (!seg._rescueAbort) continue;
+        if ((seg._rescueCount || 0) >= MAX_SLOW_RESCUES_PER_SEGMENT) continue;
+        if (now - (seg._startedAt || now) < this._slowRescueWarmupMs) continue;
+
+        const remaining = seg.end - (seg.start + (seg.received || seg.downloaded)) + 1;
+        if (remaining < 1024 * 1024) continue; // Don't waste reconnect when < 1 MB remains
+
+        // Compare against peer average speed (excluding this segment)
+        let peerSum = 0;
+        let peerCount = 0;
+        for (const other of active) {
+          if (other === seg) continue;
+          if (now - (other._startedAt || now) < 1000) continue;
+          peerSum += other._recentSpeed || 0;
+          peerCount += 1;
+        }
+        if (peerCount < 2) continue;
+
+        const peerAvg = peerSum / peerCount;
+        if (peerAvg < this._slowRescueMinPeerSpeed) {
+          seg._slowTicks = 0;
+          continue;
+        }
+
+        const isOutlier = seg._recentSpeed < peerAvg * 0.12 && seg._recentSpeed < 256 * 1024;
+        if (isOutlier) {
+          seg._slowTicks = (seg._slowTicks || 0) + 1;
+          if (seg._slowTicks >= this._slowRescueSeconds) {
+            seg._slowTicks = 0;
+            seg._rescueAbort();
+          }
+        } else {
+          seg._slowTicks = 0;
+        }
+      }
+    }, 1000);
+  }
+
+  _stopSlowSegmentMonitor() {
+    if (this._slowMonitorTimer) {
+      clearInterval(this._slowMonitorTimer);
+      this._slowMonitorTimer = null;
+    }
   }
 
   /**
@@ -824,7 +958,6 @@ class DownloadTask extends EventEmitter {
       }
       curPos += bytesWritten;
 
-      // Advance past fully written buffers (handles partial OS writev safely)
       let consumed = bytesWritten;
       let idx = 0;
       while (idx < remaining.length && consumed >= remaining[idx].length) {
@@ -861,7 +994,7 @@ class DownloadTask extends EventEmitter {
     await new Promise((resolve, reject) => {
       const mod = getHttpModule(this.finalUrl);
       const parsed = new URL(this.finalUrl);
-      const outStream = fs.createWriteStream(this.tempPath, { highWaterMark: WRITE_BUFFER_THRESHOLD });
+      const outStream = fs.createWriteStream(this.tempPath, { highWaterMark: MAX_WRITE_BUFFER });
       const headers = {
         'User-Agent': DEFAULT_USER_AGENT,
         Accept: '*/*',
@@ -970,13 +1103,14 @@ class DownloadTask extends EventEmitter {
       await fsp.rename(this.tempPath, this.savePath);
     }
 
-    this._stopProgressTicker();
+    this._stopTimers();
     this._currentSpeed = 0;
     this._activeWorkers = 0;
     this.downloadedBytes = this.totalSize || this.downloadedBytes;
     for (const seg of this.segments) {
       seg.status = 'completed';
       seg.received = seg.downloaded;
+      seg._rescueAbort = null;
     }
     this.status = 'completed';
     this.completedAt = Date.now();
@@ -1029,6 +1163,11 @@ class DownloadTask extends EventEmitter {
       clearInterval(this._progressTimer);
       this._progressTimer = null;
     }
+  }
+
+  _stopTimers() {
+    this._stopProgressTicker();
+    this._stopSlowSegmentMonitor();
   }
 }
 

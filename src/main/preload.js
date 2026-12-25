@@ -33,4 +33,5 @@ contextBridge.exposeInMainWorld('icarus', {
   onSettingsUpdate: (cb) => ipcRenderer.on('dm:settings-update', (_e, settings) => cb(settings)),
   onChecksumProgress: (cb) => ipcRenderer.on('dm:checksum-progress', (_e, info) => cb(info)),
   onBrowserCaptured: (cb) => ipcRenderer.on('dm:browser-captured', (_e, data) => cb(data)),
+  onFullSync: (cb) => ipcRenderer.on('dm:full-sync', (_e, data) => cb(data)),
 });

@@ -1,5 +1,10 @@
 'use strict';
 
+// Match main.js libuv threadpool optimization
+if (!process.env.UV_THREADPOOL_SIZE) {
+  process.env.UV_THREADPOOL_SIZE = '16';
+}
+
 const http = require('http');
 const crypto = require('crypto');
 const fsp = require('fs/promises');

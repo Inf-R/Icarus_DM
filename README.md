@@ -7,7 +7,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-1.5.0-f59e0b?style=flat-square" alt="Version 1.5.0" />
+    <img src="https://img.shields.io/badge/version-1.6.0-f59e0b?style=flat-square" alt="Version 1.6.0" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0ea5e9?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/Electron-35-47848F?style=flat-square&logo=electron&logoColor=white" alt="Electron 35" />
     <img src="https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js" />
@@ -74,8 +74,8 @@ Pantau seluruh antrean unduhan, grafik kecepatan *real-time*, serta progres tiap
 ## ✨ Fitur Utama
 
 ### ⚡ Performa & Keandalan Engine
-* **Multi-Connection Segmented Download (1–32 koneksi):** Memecah file menggunakan HTTP `Range`, menampung di RAM buffer **2 MB per segmen**, lalu menulis paralel via `writev()` langsung ke *offset* file `.icarus` yang sudah diprealokasi—tanpa proses *merge* lambat, mendukung HTTP Keep-Alive + `TCP_NODELAY`, dan hemat RAM walau mengunduh file puluhan GB.
-* **Dynamic Segment Splitting (ala IDM):** Saat satu koneksi selesai lebih cepat, engine otomatis memecah sisa segmen milik koneksi lain agar bandwidth tetap maksimal hingga 100%.
+* **Multi-Connection Segmented Download (1–32 koneksi):** Memecah file menggunakan HTTP `Range` dengan **adaptive double-buffering** (ping-pong buffer maks 96 MB total) dan penulisan paralel `writev()` di **16 thread I/O (`UV_THREADPOOL_SIZE=16`)** langsung ke *offset* file `.icarus`—mendukung HTTP Keep-Alive + `TCP_NODELAY`, bebas *merge* lambat, dan hemat RAM.
+* **Dynamic Segment Splitting + Proactive Slow-Segment Rescue:** Memecah sisa segmen koneksi lambat saat worker lain selesai, serta mendeteksi koneksi yang macet di *CDN edge* lambat di tengah jalan untuk disambung ulang secara konservatif (aman dari *rate-limit*).
 * **Pause & Resume Lintas Sesi:** Progres per segmen disimpan otomatis ke disk (`downloads.json`) sehingga aman jika aplikasi ditutup atau PC dimatikan.
 * **Auto-Retry Exponential Backoff:** Menyambung ulang segmen secara otomatis ketika koneksi terputus atau *stall* di tengah jalan.
 * **Pembatas Kecepatan (*Token-Bucket Limiter*):** Batasi kecepatan secara global maupun khusus per file.
@@ -89,7 +89,7 @@ Pantau seluruh antrean unduhan, grafik kecepatan *real-time*, serta progres tiap
 ### 🖥️ Produktivitas Desktop
 * **Kategori Folder Otomatis (ala IDM):** Otomatis mengarahkan unduhan ke subfolder `Arsip`, `Program`, `Video`, `Musik`, `Dokumen`, atau `Dataset` (dapat dikustomisasi di Pengaturan).
 * **Ingat Path Ini:** Centang sekali saat mengunduh banyak file *multi-part* ke folder khusus—mengesampingkan kategori otomatis sampai dilepas kembali ke folder default.
-* **System Tray & Auto-Start Windows:** Saat jendela ditutup (`✕`), Icarus DM tetap aktif di System Tray seperti IDM & Discord agar selalu siap menangkap link dari Chrome.
+* **System Tray & Auto-Start Windows (Zero-IPC Mode):** Saat jendela ditutup (`✕`), Icarus DM tetap aktif di System Tray dengan **Zero-IPC Mode** (menghentikan refresh UI 150 ms selama tersembunyi agar CPU nyaris 0%) dan langsung sinkron seketika saat jendela dibuka kembali.
 
 ---
 
@@ -124,7 +124,7 @@ flowchart LR
 ## 📦 Instalasi & Cara Pakai
 
 ### Opsi 1: Menggunakan Installer Windows (Disarankan)
-1. Unduh **`Icarus-DM-Setup-1.5.0.exe`** (installer lengkap dengan shortcut Desktop & Start Menu) atau **`Icarus-DM-Portable-1.5.0.exe`** (tanpa instalasi) dari halaman **[Releases](https://github.com/Inf-R/Icarus_DM/releases)**.
+1. Unduh **`Icarus-DM-Setup-1.6.0.exe`** (installer lengkap dengan shortcut Desktop & Start Menu) atau **`Icarus-DM-Portable-1.6.0.exe`** (tanpa instalasi) dari halaman **[Releases](https://github.com/Inf-R/Icarus_DM/releases)**.
 2. Jalankan installer dan buka **Icarus DM**.
 3. Aplikasi otomatis mendengarkan integrasi browser di `127.0.0.1:17420` dan tetap siaga di **System Tray** saat jendela ditutup.
 
@@ -203,5 +203,5 @@ Menjalankan seluruh 3 suite pengujian integrasi (total **13 skenario** dengan ve
 npm run build:win
 ```
 Hasil build tersedia di folder `dist/`:
-* `Icarus-DM-Setup-1.5.0.exe` (NSIS Installer x64)
-* `Icarus-DM-Portable-1.5.0.exe` (Portable x64)
+* `Icarus-DM-Setup-1.6.0.exe` (NSIS Installer x64)
+* `Icarus-DM-Portable-1.6.0.exe` (Portable x64)

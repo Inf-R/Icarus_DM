@@ -1499,6 +1499,20 @@
       }
     });
 
+    window.icarus.onFullSync((sync) => {
+      if (!sync) return;
+      state.tasks.clear();
+      for (const task of sync.tasks || []) {
+        state.tasks.set(task.id, task);
+      }
+      if (sync.settings) state.settings = sync.settings;
+      if (sync.stats) state.stats = sync.stats;
+      if (state.selectedId && !state.tasks.has(state.selectedId)) {
+        state.selectedId = null;
+      }
+      renderAll();
+    });
+
     // Sparkline tick every 500ms
     setInterval(() => {
       pushSpeedSample(state.stats.totalSpeed || 0);

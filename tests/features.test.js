@@ -308,10 +308,84 @@ async function runTests() {
     assert.strictEqual(path.dirname(cOff.savePath), catBase);
 
     await catManager.shutdown();
-    await manager.shutdown();
-    console.log('      PASS (category routing, batch Content-Disposition routing, remember-path override, and toggle OFF verified)');
 
-    console.log('\nAll 4 Feature integration tests PASSED!');
+    // 5. Conservative Proactive Slow-Segment Rescue test (mid-download stuck edge -> reconnects on fresh socket)
+    console.log('[5/5] Testing Conservative Proactive Slow-Segment Rescue...');
+    const rescuePayload = crypto.randomBytes(16 * 1024 * 1024); // 16 MB
+    const rescueHash = crypto.createHash('sha256').update(rescuePayload).digest('hex');
+    let rescueReqSeq = 0;
+
+    const rescueServer = http.createServer((req, res) => {
+      const headers = {
+        'Accept-Ranges': 'bytes',
+        'Content-Type': 'application/octet-stream',
+      };
+      if (req.method === 'HEAD') {
+        headers['Content-Length'] = rescuePayload.length;
+        res.writeHead(200, headers);
+        return res.end();
+      }
+      rescueReqSeq += 1;
+      const mySeq = rescueReqSeq;
+      const match = (req.headers.range || '').match(/bytes=(\d+)-(\d*)/);
+      const start = match ? parseInt(match[1], 10) : 0;
+      const end = match && match[2] ? Math.min(parseInt(match[2], 10), rescuePayload.length - 1) : rescuePayload.length - 1;
+      headers['Content-Range'] = `bytes ${start}-${end}/${rescuePayload.length}`;
+      headers['Content-Length'] = end - start + 1;
+      res.writeHead(206, headers);
+
+      // 1st connection gets stuck at 32 KB/s; peers run at ~1.1 MB/s; any rescued reconnect runs fast!
+      let offset = start;
+      const isStuck = mySeq === 1;
+      const isPeer = mySeq >= 2 && mySeq <= 4;
+      const sliceSize = isStuck ? 4096 : 32768;
+      const intervalMs = isStuck ? 125 : isPeer ? 28 : 2;
+
+      const timer = setInterval(() => {
+        if (res.destroyed) {
+          clearInterval(timer);
+          return;
+        }
+        const next = Math.min(offset + sliceSize, end + 1);
+        res.write(rescuePayload.subarray(offset, next));
+        offset = next;
+        if (offset > end) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, intervalMs);
+      res.on('close', () => clearInterval(timer));
+    });
+
+    await new Promise((r) => rescueServer.listen(0, '127.0.0.1', r));
+    const rescuePort = rescueServer.address().port;
+
+    const { DownloadTask } = require('../src/engine/DownloadTask');
+    const rescueSavePath = path.join(tmpRoot, 'rescued.bin');
+    const rescueTask = new DownloadTask({
+      id: 'rescue-test',
+      url: `http://127.0.0.1:${rescuePort}/stuck`,
+      finalUrl: `http://127.0.0.1:${rescuePort}/stuck`,
+      fileName: 'rescued.bin',
+      savePath: rescueSavePath,
+      totalSize: rescuePayload.length,
+      acceptRanges: true,
+      connections: 4,
+      // Tighter window strictly for fast unit-test execution
+      slowRescueWarmupMs: 800,
+      slowRescueSeconds: 2,
+      slowRescueMinPeerSpeed: 300 * 1024,
+    });
+    await rescueTask.start();
+    assert.strictEqual(rescueTask.status, 'completed', 'Rescued task should complete');
+    assert.ok(rescueTask._slowRescueCountTotal >= 1, `Expected >= 1 proactive slow rescue, got ${rescueTask._slowRescueCountTotal}`);
+    const actualRescueHash = crypto.createHash('sha256').update(await fsp.readFile(rescueSavePath)).digest('hex');
+    assert.strictEqual(actualRescueHash, rescueHash, 'SHA-256 mismatch after proactive slow-segment rescue');
+    rescueServer.close();
+    console.log(`      PASS (triggered ${rescueTask._slowRescueCountTotal}x proactive rescue mid-download & verified SHA-256)`);
+
+    await manager.shutdown();
+    console.log('\nAll 5 Feature integration tests PASSED!');
   } finally {
     server.close();
     await fsp.rm(tmpRoot, { recursive: true, force: true });

@@ -1,5 +1,10 @@
 'use strict';
 
+// Boost libuv I/O threadpool from 4 -> 16 BEFORE any fs/dns/crypto work runs
+if (!process.env.UV_THREADPOOL_SIZE) {
+  process.env.UV_THREADPOOL_SIZE = '16';
+}
+
 const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Tray, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -158,15 +163,31 @@ async function createWindow(showInitially = true) {
     }
   });
 
+  mainWindow.on('show', () => syncFullStateToRenderer());
+  mainWindow.on('restore', () => syncFullStateToRenderer());
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
 }
 
-function sendToRenderer(channel, payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, payload);
-  }
+function isWindowVisible() {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized());
+}
+
+function sendToRenderer(channel, payload, onlyWhenVisible = false) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (onlyWhenVisible && !isWindowVisible()) return;
+  mainWindow.webContents.send(channel, payload);
+}
+
+function syncFullStateToRenderer() {
+  if (!manager || !mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('dm:full-sync', {
+    tasks: manager.getAllSnapshots(),
+    settings: { ...manager.settings },
+    stats: manager.getGlobalStats(),
+  });
 }
 
 async function focusMainWindow() {
@@ -350,23 +371,29 @@ app.whenReady().then(async () => {
     }
   }
 
-  manager.on('taskAdded', (snapshot) => sendToRenderer('dm:task-added', snapshot));
-  manager.on('taskUpdate', (snapshot) => sendToRenderer('dm:task-update', snapshot));
-  manager.on('taskRemoved', (id) => sendToRenderer('dm:task-removed', id));
+  manager.on('taskAdded', (snapshot) => sendToRenderer('dm:task-added', snapshot, true));
+  manager.on('taskUpdate', (snapshot) => sendToRenderer('dm:task-update', snapshot, true));
+  manager.on('taskRemoved', (id) => sendToRenderer('dm:task-removed', id, true));
   manager.on('settingsUpdate', (settings) => {
-    sendToRenderer('dm:settings-update', settings);
+    sendToRenderer('dm:settings-update', settings, true);
     rebuildTrayMenu();
   });
+
+  let lastTrayTooltipAt = 0;
   manager.on('statsUpdate', (stats) => {
-    sendToRenderer('dm:stats-update', stats);
-    if (tray) {
+    // Zero-IPC Background Tray Mode: skip 150ms renderer IPC while hidden in System Tray
+    sendToRenderer('dm:stats-update', stats, true);
+
+    const now = Date.now();
+    if (tray && (stats.activeCount === 0 || now - lastTrayTooltipAt >= 1000)) {
+      lastTrayTooltipAt = now;
       if (stats.activeCount > 0) {
         tray.setToolTip(`Icarus DM — ${stats.activeCount} aktif (${formatTraySpeed(stats.totalSpeed)})`);
       } else {
         tray.setToolTip('Icarus DM — Siap menangkap unduhan');
       }
     }
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    if (isWindowVisible()) {
       if (stats.activeCount > 0) {
         mainWindow.setProgressBar(stats.overallActiveProgress >= 0 ? stats.overallActiveProgress : 2);
       } else {
